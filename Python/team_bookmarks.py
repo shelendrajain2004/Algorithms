@@ -1,0 +1,1243 @@
+#!/usr/bin/env python3
+"""
+TeamBookmarker - Self-Hosted Windows Team Bookmark Manager
+Zero-dependency Python 3 web application for bookmarking URLs, Windows folders,
+local file paths, and UNC network shares, shareable across your local team network.
+Includes permission-gated import from Google Chrome and Microsoft Edge bookmarks.
+
+Usage:
+    python team_bookmarks-v2.py
+    python team_bookmarks-v2.py --port 8080 --host 0.0.0.0
+"""
+
+import argparse
+import json
+import os
+import re
+import socket
+import sqlite3
+import sys
+import threading
+import webbrowser
+from datetime import datetime, timezone
+from html.parser import HTMLParser
+from http import HTTPStatus
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import urlparse
+
+APP_DIR = os.path.dirname(os.path.abspath(__file__))
+DB_PATH = os.path.join(APP_DIR, "bookmarks.db")
+DB_LOCK = threading.Lock()
+
+
+def get_lan_ip() -> str:
+    """Detect the host machine's primary LAN IPv4 address."""
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            s.connect(("8.8.8.8", 80))
+            return s.getsockname()[0]
+    except OSError:
+        try:
+            return socket.gethostbyname(socket.gethostname())
+        except OSError:
+            return "127.0.0.1"
+
+
+def infer_bookmark_type(target: str, explicit_type: str = "") -> str:
+    """Infer whether target is a web link, folder, or file."""
+    if explicit_type in ("link", "folder", "file"):
+        return explicit_type
+    t = target.strip()
+    if re.match(r"^https?://", t, re.IGNORECASE):
+        return "link"
+    if t.startswith("\\\\") or re.match(r"^[A-Za-z]:\\", t):
+        base = os.path.basename(t.rstrip("\\/"))
+        if "." in base and not t.endswith("\\"):
+            return "file"
+        return "folder"
+    return "link"
+
+
+def init_db(db_path: str = DB_PATH) -> None:
+    """Initialize SQLite database with WAL mode for concurrent reads/writes."""
+    with DB_LOCK:
+        conn = sqlite3.connect(db_path)
+        try:
+            conn.execute("PRAGMA journal_mode=WAL;")
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS bookmarks (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    title TEXT NOT NULL,
+                    target TEXT NOT NULL,
+                    type TEXT NOT NULL DEFAULT 'link',
+                    category TEXT NOT NULL DEFAULT 'General',
+                    tags TEXT NOT NULL DEFAULT '',
+                    description TEXT NOT NULL DEFAULT '',
+                    added_by TEXT NOT NULL DEFAULT 'Team',
+                    created_at TEXT NOT NULL
+                )
+                """
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+
+def get_connection(db_path: str = DB_PATH) -> sqlite3.Connection:
+    conn = sqlite3.connect(db_path)
+    conn.row_factory = sqlite3.Row
+    return conn
+
+
+def get_browser_user_data_dirs() -> dict:
+    """Return standard Windows/Linux/macOS User Data directories for Chrome and Edge."""
+    dirs = {}
+    if sys.platform == "win32":
+        local_app = os.environ.get("LOCALAPPDATA", "")
+        if local_app:
+            dirs["chrome"] = os.path.join(local_app, "Google", "Chrome", "User Data")
+            dirs["edge"] = os.path.join(local_app, "Microsoft", "Edge", "User Data")
+    elif sys.platform == "darwin":
+        home = os.path.expanduser("~")
+        dirs["chrome"] = os.path.join(home, "Library", "Application Support", "Google", "Chrome")
+        dirs["edge"] = os.path.join(home, "Library", "Application Support", "Microsoft Edge")
+    else:
+        home = os.path.expanduser("~")
+        dirs["chrome"] = os.path.join(home, ".config", "google-chrome")
+        dirs["edge"] = os.path.join(home, ".config", "microsoft-edge")
+    return dirs
+
+
+def discover_browser_profiles() -> list:
+    """Discover Chrome and Edge profiles that have a Bookmarks file on the host."""
+    found = []
+    for browser, base_dir in get_browser_user_data_dirs().items():
+        if not base_dir or not os.path.isdir(base_dir):
+            continue
+        try:
+            entries = sorted(os.listdir(base_dir))
+        except OSError:
+            continue
+        for entry in entries:
+            if entry == "Default" or entry.startswith("Profile "):
+                bm_file = os.path.join(base_dir, entry, "Bookmarks")
+                if os.path.isfile(bm_file):
+                    found.append({
+                        "browser": browser,
+                        "browser_label": "Google Chrome" if browser == "chrome" else "Microsoft Edge",
+                        "profile": entry,
+                        "path": bm_file,
+                    })
+    return found
+
+
+def parse_chromium_bookmarks_json(raw_text: str, source_label: str = "Browser") -> list:
+    """Parse Chromium (Chrome/Edge) Bookmarks JSON into normalized bookmark dicts."""
+    data = json.loads(raw_text)
+    roots = data.get("roots", {})
+    results = []
+
+    def walk(node: dict, folder_trail: list) -> None:
+        if not isinstance(node, dict):
+            return
+        ntype = node.get("type")
+        if ntype == "url":
+            url = (node.get("url") or "").strip()
+            title = (node.get("name") or url).strip()
+            if not url or url.lower().startswith(("javascript:", "chrome://", "edge://", "about:")):
+                return
+            category = " / ".join(folder_trail) if folder_trail else source_label
+            results.append({
+                "title": title,
+                "target": url,
+                "type": infer_bookmark_type(url),
+                "category": category,
+                "tags": source_label.lower().replace(" ", "-"),
+                "description": f"Imported from {source_label}",
+            })
+        elif ntype == "folder" or "children" in node:
+            name = (node.get("name") or "").strip()
+            next_trail = folder_trail + ([name] if name else [])
+            for child in node.get("children", []):
+                walk(child, next_trail)
+
+    for root_key in ("bookmark_bar", "other", "synced"):
+        if root_key in roots and isinstance(roots[root_key], dict):
+            walk(roots[root_key], [])
+
+    return results
+
+
+class _NetscapeBookmarkParser(HTMLParser):
+    """Parser for exported Chrome/Edge HTML bookmark files."""
+
+    def __init__(self, source_label: str = "Browser HTML"):
+        super().__init__()
+        self.source_label = source_label
+        self.folder_stack = []
+        self.current_href = None
+        self.current_title_parts = []
+        self.in_h3 = False
+        self.current_h3_parts = []
+        self.results = []
+
+    def handle_starttag(self, tag, attrs):
+        t = tag.lower()
+        attr_map = dict(attrs)
+        if t == "h3":
+            self.in_h3 = True
+            self.current_h3_parts = []
+        elif t == "a":
+            self.current_href = (attr_map.get("href") or "").strip()
+            self.current_title_parts = []
+
+    def handle_endtag(self, tag):
+        t = tag.lower()
+        if t == "h3" and self.in_h3:
+            self.in_h3 = False
+            folder_name = "".join(self.current_h3_parts).strip()
+            if folder_name:
+                self.folder_stack.append(folder_name)
+        elif t == "dl" and self.folder_stack:
+            self.folder_stack.pop()
+        elif t == "a" and self.current_href is not None:
+            url = self.current_href
+            title = "".join(self.current_title_parts).strip() or url
+            self.current_href = None
+            self.current_title_parts = []
+            if url and not url.lower().startswith(("javascript:", "chrome://", "edge://", "about:")):
+                category = " / ".join(self.folder_stack) if self.folder_stack else self.source_label
+                self.results.append({
+                    "title": title,
+                    "target": url,
+                    "type": infer_bookmark_type(url),
+                    "category": category,
+                    "tags": "imported",
+                    "description": f"Imported from {self.source_label}",
+                })
+
+    def handle_data(self, data):
+        if self.in_h3:
+            self.current_h3_parts.append(data)
+        elif self.current_href is not None:
+            self.current_title_parts.append(data)
+
+
+def parse_bookmark_content(raw_text: str, source_label: str = "Browser") -> list:
+    """Auto-detect Chromium JSON vs exported HTML bookmark format and parse."""
+    stripped = raw_text.lstrip()
+    if stripped.startswith("{"):
+        return parse_chromium_bookmarks_json(raw_text, source_label)
+    parser = _NetscapeBookmarkParser(source_label)
+    parser.feed(raw_text)
+    return parser.results
+
+
+HTML_PAGE = r"""<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>TeamBookmarker — Shared Links & Windows Paths</title>
+  <style>
+    :root {
+      --bg: #0f172a;
+      --surface: #1e293b;
+      --surface-hover: #273549;
+      --border: #334155;
+      --text: #f1f5f9;
+      --muted: #94a3b8;
+      --accent: #38bdf8;
+      --accent-hover: #0ea5e9;
+      --green: #34d399;
+      --amber: #fbbf24;
+      --purple: #a78bfa;
+      --red: #f87171;
+    }
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      font-family: 'Segoe UI', -apple-system, BlinkMacSystemFont, Roboto, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.5;
+      min-height: 100vh;
+    }
+    .container { max-width: 1120px; margin: 0 auto; padding: 24px 20px 60px; }
+    header {
+      display: flex; flex-wrap: wrap; justify-content: space-between;
+      align-items: center; gap: 16px; margin-bottom: 20px;
+      padding-bottom: 18px; border-bottom: 1px solid var(--border);
+    }
+    .brand h1 { font-size: 1.5rem; font-weight: 700; letter-spacing: -0.02em; }
+    .brand p { color: var(--muted); font-size: 0.9rem; }
+    .share-bar {
+      display: flex; align-items: center; gap: 10px;
+      background: var(--surface); border: 1px solid var(--border);
+      padding: 8px 14px; border-radius: 10px; font-size: 0.85rem;
+    }
+    .share-bar code { color: var(--accent); font-family: Consolas, monospace; }
+    .btn {
+      border: none; border-radius: 8px; padding: 8px 14px;
+      font-size: 0.88rem; font-weight: 600; cursor: pointer;
+      transition: background 0.15s, transform 0.08s;
+      display: inline-flex; align-items: center; gap: 6px;
+    }
+    .btn:active { transform: scale(0.98); }
+    .btn:disabled { opacity: 0.5; cursor: not-allowed; }
+    .btn-primary { background: var(--accent); color: #0f172a; }
+    .btn-primary:hover:not(:disabled) { background: var(--accent-hover); }
+    .btn-success { background: var(--green); color: #0f172a; }
+    .btn-success:hover:not(:disabled) { background: #10b981; }
+    .btn-secondary { background: var(--surface-hover); color: var(--text); border: 1px solid var(--border); }
+    .btn-secondary:hover:not(:disabled) { background: #334155; }
+    .btn-danger { background: rgba(248, 113, 113, 0.15); color: var(--red); border: 1px solid rgba(248, 113, 113, 0.3); }
+    .btn-danger:hover { background: rgba(248, 113, 113, 0.25); }
+    .btn-sm { padding: 5px 10px; font-size: 0.8rem; }
+
+    .controls {
+      display: flex; flex-wrap: wrap; gap: 10px; align-items: center;
+      margin-bottom: 16px;
+    }
+    .search-box {
+      flex: 1; min-width: 240px;
+      background: var(--surface); border: 1px solid var(--border);
+      color: var(--text); padding: 10px 14px; border-radius: 10px;
+      font-size: 0.95rem; outline: none;
+    }
+    .search-box:focus { border-color: var(--accent); }
+
+    .tabs { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 18px; }
+    .tab {
+      background: var(--surface); color: var(--muted); border: 1px solid var(--border);
+      padding: 6px 14px; border-radius: 999px; font-size: 0.85rem;
+      cursor: pointer; font-weight: 500;
+    }
+    .tab.active { background: var(--accent); color: #0f172a; border-color: var(--accent); font-weight: 700; }
+
+    .grid {
+      display: grid; grid-template-columns: repeat(auto-fill, minmax(330px, 1fr));
+      gap: 14px;
+    }
+    .card {
+      background: var(--surface); border: 1px solid var(--border);
+      border-radius: 12px; padding: 16px;
+      display: flex; flex-direction: column; justify-content: space-between;
+      transition: border-color 0.15s;
+    }
+    .card:hover { border-color: #475569; }
+    .card-top { display: flex; justify-content: space-between; align-items: flex-start; gap: 8px; margin-bottom: 8px; }
+    .badge {
+      font-size: 0.72rem; font-weight: 700; text-transform: uppercase;
+      padding: 3px 8px; border-radius: 6px; letter-spacing: 0.04em;
+    }
+    .badge-link { background: rgba(56, 189, 248, 0.15); color: var(--accent); }
+    .badge-folder { background: rgba(251, 191, 36, 0.15); color: var(--amber); }
+    .badge-file { background: rgba(167, 139, 250, 0.15); color: var(--purple); }
+    .badge-dup { background: rgba(148, 163, 184, 0.2); color: var(--muted); }
+    .card h3 { font-size: 1.05rem; font-weight: 600; margin-bottom: 4px; word-break: break-word; }
+    .target-path {
+      font-family: Consolas, monospace; font-size: 0.8rem; color: var(--muted);
+      background: rgba(15, 23, 42, 0.6); padding: 6px 9px; border-radius: 6px;
+      word-break: break-all; margin: 8px 0; border: 1px solid #293548;
+    }
+    .desc { font-size: 0.86rem; color: #cbd5e1; margin-bottom: 10px; }
+    .meta {
+      display: flex; flex-wrap: wrap; gap: 6px; align-items: center;
+      font-size: 0.78rem; color: var(--muted); margin-bottom: 12px;
+    }
+    .tag {
+      background: #0f172a; border: 1px solid var(--border);
+      padding: 2px 7px; border-radius: 5px; color: #cbd5e1;
+    }
+    .card-actions { display: flex; flex-wrap: wrap; gap: 8px; padding-top: 10px; border-top: 1px solid #293548; }
+
+    .empty {
+      text-align: center; padding: 48px 20px; color: var(--muted);
+      background: var(--surface); border: 1px dashed var(--border); border-radius: 12px;
+    }
+
+    dialog {
+      background: var(--surface); color: var(--text); border: 1px solid var(--border);
+      border-radius: 14px; padding: 24px; max-width: 540px; width: 92%;
+      margin: auto; box-shadow: 0 20px 50px rgba(0,0,0,0.6);
+    }
+    dialog.wide { max-width: 780px; }
+    dialog::backdrop { background: rgba(0, 0, 0, 0.65); }
+    dialog h2 { margin-bottom: 12px; font-size: 1.2rem; }
+    .form-group { margin-bottom: 12px; }
+    .form-group label { display: block; font-size: 0.84rem; color: var(--muted); margin-bottom: 4px; }
+    .form-group input, .form-group select, .form-group textarea {
+      width: 100%; background: var(--bg); color: var(--text);
+      border: 1px solid var(--border); border-radius: 8px;
+      padding: 9px 11px; font-size: 0.92rem; font-family: inherit;
+    }
+    .form-group input:focus, .form-group select:focus, .form-group textarea:focus {
+      outline: none; border-color: var(--accent);
+    }
+    .modal-actions { display: flex; justify-content: flex-end; gap: 10px; margin-top: 18px; }
+
+    .import-notice {
+      background: rgba(56, 189, 248, 0.1); border: 1px solid rgba(56, 189, 248, 0.3);
+      color: #bae6fd; padding: 10px 14px; border-radius: 8px; font-size: 0.86rem;
+      margin-bottom: 14px;
+    }
+    .profile-row {
+      display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 12px;
+    }
+    .preview-toolbar {
+      display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center;
+      gap: 10px; margin: 12px 0 8px; padding: 8px 0; border-top: 1px solid var(--border);
+    }
+    .preview-list {
+      max-height: 310px; overflow-y: auto; border: 1px solid var(--border);
+      border-radius: 8px; background: var(--bg);
+    }
+    .preview-item {
+      display: flex; align-items: flex-start; gap: 10px;
+      padding: 9px 12px; border-bottom: 1px solid #1e293b; font-size: 0.86rem;
+    }
+    .preview-item:last-child { border-bottom: none; }
+    .preview-item input[type="checkbox"] { margin-top: 4px; width: 16px; height: 16px; cursor: pointer; }
+    .preview-info { flex: 1; min-width: 0; }
+    .preview-title { font-weight: 600; color: var(--text); word-break: break-word; }
+    .preview-url { font-family: Consolas, monospace; font-size: 0.78rem; color: var(--muted); word-break: break-all; }
+    .preview-cat { font-size: 0.75rem; color: var(--accent); margin-top: 2px; }
+
+    .toast {
+      position: fixed; bottom: 22px; right: 22px; background: var(--green); color: #0f172a;
+      padding: 10px 16px; border-radius: 8px; font-weight: 600; font-size: 0.88rem;
+      display: none; box-shadow: 0 8px 24px rgba(0,0,0,0.35); z-index: 999;
+    }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <header>
+      <div class="brand">
+        <h1>TeamBookmarker</h1>
+        <p>Shared team directory for web links, Windows folders, files &amp; UNC shares</p>
+      </div>
+      <div class="share-bar">
+        <span>Team Link:</span>
+        <code id="shareUrl">Loading...</code>
+        <button class="btn btn-secondary btn-sm" onclick="copyShareUrl()">Copy Link</button>
+      </div>
+    </header>
+
+    <div class="controls">
+      <input id="searchInput" class="search-box" type="text" placeholder="Search by title, path, category, tag, or author..." oninput="render()" />
+      <button class="btn btn-primary" onclick="openModal()">+ Add Bookmark</button>
+      <button class="btn btn-secondary" onclick="openImportModal()">Import Chrome / Edge</button>
+      <button class="btn btn-secondary" onclick="exportBookmarks()">Export JSON</button>
+    </div>
+
+    <div class="tabs" id="typeTabs">
+      <button class="tab active" data-type="all" onclick="setTypeFilter('all', this)">All</button>
+      <button class="tab" data-type="link" onclick="setTypeFilter('link', this)">Web Links</button>
+      <button class="tab" data-type="folder" onclick="setTypeFilter('folder', this)">Windows Folders</button>
+      <button class="tab" data-type="file" onclick="setTypeFilter('file', this)">Files</button>
+    </div>
+
+    <div id="bookmarkGrid" class="grid"></div>
+  </div>
+
+  <!-- Add / Edit Modal -->
+  <dialog id="bookmarkModal">
+    <h2 id="modalTitle">Add Bookmark</h2>
+    <form id="bookmarkForm" onsubmit="saveBookmark(event)">
+      <input type="hidden" id="bmId" />
+      <div class="form-group">
+        <label>Title *</label>
+        <input id="bmTitle" required placeholder="e.g., Q4 Architecture Docs or Shared Releases Folder" />
+      </div>
+      <div class="form-group">
+        <label>Type *</label>
+        <select id="bmType">
+          <option value="link">Web Link (https://...)</option>
+          <option value="folder">Windows Folder / UNC Share (C:\... or \\server\...)</option>
+          <option value="file">File Path (C:\docs\spec.pdf)</option>
+        </select>
+      </div>
+      <div class="form-group">
+        <label>URL or Windows Path *</label>
+        <input id="bmTarget" required placeholder="https://... or \\fileserver\team\builds or C:\Projects" />
+      </div>
+      <div class="form-group">
+        <label>Category</label>
+        <input id="bmCategory" placeholder="e.g., Engineering, Docs, Tools, Builds" value="General" />
+      </div>
+      <div class="form-group">
+        <label>Tags (comma-separated)</label>
+        <input id="bmTags" placeholder="e.g., release, wiki, prod" />
+      </div>
+      <div class="form-group">
+        <label>Added By</label>
+        <input id="bmAddedBy" placeholder="Your name" value="Team" />
+      </div>
+      <div class="form-group">
+        <label>Description</label>
+        <textarea id="bmDesc" rows="2" placeholder="Optional context for teammates..."></textarea>
+      </div>
+      <div class="modal-actions">
+        <button type="button" class="btn btn-secondary" onclick="closeModal()">Cancel</button>
+        <button type="submit" class="btn btn-primary">Save</button>
+      </div>
+    </form>
+  </dialog>
+
+  <!-- Import Chrome / Edge Permission Modal -->
+  <dialog id="importModal" class="wide">
+    <h2>Import from Chrome / Edge Bookmarks</h2>
+    <div class="import-notice">
+      <strong>Permission Required:</strong> Scanning a browser profile or file only <em>previews</em> bookmarks here. Nothing is added to the shared team database until you review, select, and click <strong>Approve &amp; Add Selected</strong>.
+    </div>
+
+    <div id="hostProfilesSection" style="display:none;">
+      <label style="display:block; font-size:0.84rem; color:var(--muted); margin-bottom:6px;">
+        Detected Local Browser Profiles (Host Machine):
+      </label>
+      <div id="profileButtons" class="profile-row"></div>
+    </div>
+
+    <div class="form-group">
+      <label>Or select a Chrome/Edge <code>Bookmarks</code> JSON file or exported <code>.html</code> file:</label>
+      <input type="file" id="importFileInput" accept=".html,.htm,.json,*" onchange="handleImportFile(event)" />
+    </div>
+
+    <div id="previewSection" style="display:none;">
+      <div class="preview-toolbar">
+        <div style="display:flex; gap:8px; align-items:center; flex-wrap:wrap;">
+          <input id="previewSearch" type="text" placeholder="Filter preview..." oninput="renderPreview()"
+                 style="background:var(--bg); color:var(--text); border:1px solid var(--border); border-radius:6px; padding:5px 9px; font-size:0.84rem;" />
+          <button type="button" class="btn btn-secondary btn-sm" onclick="toggleAllPreview(true)">Select New</button>
+          <button type="button" class="btn btn-secondary btn-sm" onclick="toggleAllPreview(false)">Deselect All</button>
+        </div>
+        <span id="previewCount" style="font-size:0.84rem; color:var(--muted);"></span>
+      </div>
+
+      <div id="previewList" class="preview-list"></div>
+
+      <div style="display:flex; gap:12px; margin-top:12px; flex-wrap:wrap;">
+        <div class="form-group" style="flex:1; min-width:180px; margin-bottom:0;">
+          <label>Added By</label>
+          <input id="importAddedBy" value="Team" placeholder="Your name" />
+        </div>
+        <div class="form-group" style="flex:1; min-width:180px; margin-bottom:0;">
+          <label>Override Category (optional)</label>
+          <input id="importCategoryOverride" placeholder="Leave blank to keep browser folders" />
+        </div>
+      </div>
+    </div>
+
+    <div class="modal-actions">
+      <button type="button" class="btn btn-secondary" onclick="closeImportModal()">Cancel</button>
+      <button type="button" id="confirmImportBtn" class="btn btn-success" onclick="confirmImport()" disabled>
+        Approve &amp; Add Selected (0)
+      </button>
+    </div>
+  </dialog>
+
+  <div id="toast" class="toast"></div>
+
+  <script>
+    let bookmarks = [];
+    let activeType = 'all';
+    let isLocalHost = false;
+    let previewItems = [];
+
+    async function loadServerInfo() {
+      const res = await fetch('/api/info');
+      const info = await res.json();
+      isLocalHost = info.is_localhost;
+      document.getElementById('shareUrl').textContent = info.share_url;
+    }
+
+    async function loadBookmarks() {
+      const res = await fetch('/api/bookmarks');
+      bookmarks = await res.json();
+      render();
+    }
+
+    function setTypeFilter(type, el) {
+      activeType = type;
+      document.querySelectorAll('#typeTabs .tab').forEach(t => t.classList.remove('active'));
+      el.classList.add('active');
+      render();
+    }
+
+    function showToast(msg) {
+      const toast = document.getElementById('toast');
+      toast.textContent = msg;
+      toast.style.display = 'block';
+      setTimeout(() => { toast.style.display = 'none'; }, 2600);
+    }
+
+    function copyText(text, label = 'Copied to clipboard!') {
+      if (navigator.clipboard && window.isSecureContext) {
+        navigator.clipboard.writeText(text).then(() => showToast(label));
+      } else {
+        const ta = document.createElement('textarea');
+        ta.value = text;
+        document.body.appendChild(ta);
+        ta.select();
+        document.execCommand('copy');
+        ta.remove();
+        showToast(label);
+      }
+    }
+
+    function copyShareUrl() {
+      copyText(document.getElementById('shareUrl').textContent, 'Team link copied!');
+    }
+
+    function escapeHtml(str) {
+      return String(str || '')
+        .replace(/&/g, '&amp;').replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+    }
+
+    async function openOnHost(id) {
+      const res = await fetch(`/api/bookmarks/${id}/open`, { method: 'POST' });
+      const data = await res.json();
+      if (res.ok) showToast('Opened on host machine');
+      else showToast(data.error || 'Could not open path');
+    }
+
+    function render() {
+      const q = document.getElementById('searchInput').value.trim().toLowerCase();
+      const filtered = bookmarks.filter(b => {
+        if (activeType !== 'all' && b.type !== activeType) return false;
+        if (!q) return true;
+        return [b.title, b.target, b.category, b.tags, b.description, b.added_by]
+          .some(v => (v || '').toLowerCase().includes(q));
+      });
+
+      const grid = document.getElementById('bookmarkGrid');
+      if (!filtered.length) {
+        grid.innerHTML = `<div class="empty" style="grid-column: 1 / -1;">
+          No bookmarks match your filter. Click <strong>+ Add Bookmark</strong> or <strong>Import Chrome / Edge</strong>.
+        </div>`;
+        return;
+      }
+
+      grid.innerHTML = filtered.map(b => {
+        const badgeClass = `badge-${b.type}`;
+        const tagsHtml = (b.tags || '').split(',').map(t => t.trim()).filter(Boolean)
+          .map(t => `<span class="tag">#${escapeHtml(t)}</span>`).join('');
+
+        let primaryAction = '';
+        if (b.type === 'link') {
+          primaryAction = `<a class="btn btn-primary btn-sm" href="${escapeHtml(b.target)}" target="_blank" rel="noopener noreferrer" style="text-decoration:none;">Open Link</a>`;
+        } else {
+          primaryAction = `<button class="btn btn-primary btn-sm" onclick='copyText(${JSON.stringify(b.target)}, "Path copied! Paste in File Explorer or Win+R")'>Copy Path</button>`;
+        }
+
+        const hostOpenBtn = (isLocalHost && b.type !== 'link')
+          ? `<button class="btn btn-secondary btn-sm" onclick="openOnHost(${b.id})">Open Local</button>`
+          : '';
+
+        return `
+          <div class="card">
+            <div>
+              <div class="card-top">
+                <h3>${escapeHtml(b.title)}</h3>
+                <span class="badge ${badgeClass}">${escapeHtml(b.type)}</span>
+              </div>
+              <div class="target-path">${escapeHtml(b.target)}</div>
+              ${b.description ? `<p class="desc">${escapeHtml(b.description)}</p>` : ''}
+              <div class="meta">
+                <span class="tag">${escapeHtml(b.category)}</span>
+                ${tagsHtml}
+                <span>by ${escapeHtml(b.added_by)}</span>
+              </div>
+            </div>
+            <div class="card-actions">
+              ${primaryAction}
+              ${hostOpenBtn}
+              <button class="btn btn-secondary btn-sm" onclick="editBookmark(${b.id})">Edit</button>
+              <button class="btn btn-danger btn-sm" onclick="deleteBookmark(${b.id})">Delete</button>
+            </div>
+          </div>
+        `;
+      }).join('');
+    }
+
+    function openModal(bm = null) {
+      document.getElementById('modalTitle').textContent = bm ? 'Edit Bookmark' : 'Add Bookmark';
+      document.getElementById('bmId').value = bm ? bm.id : '';
+      document.getElementById('bmTitle').value = bm ? bm.title : '';
+      document.getElementById('bmType').value = bm ? bm.type : 'link';
+      document.getElementById('bmTarget').value = bm ? bm.target : '';
+      document.getElementById('bmCategory').value = bm ? bm.category : 'General';
+      document.getElementById('bmTags').value = bm ? bm.tags : '';
+      document.getElementById('bmAddedBy').value = bm ? bm.added_by : 'Team';
+      document.getElementById('bmDesc').value = bm ? bm.description : '';
+      document.getElementById('bookmarkModal').showModal();
+    }
+
+    function closeModal() {
+      document.getElementById('bookmarkModal').close();
+    }
+
+    function editBookmark(id) {
+      const bm = bookmarks.find(b => b.id === id);
+      if (bm) openModal(bm);
+    }
+
+    async function saveBookmark(e) {
+      e.preventDefault();
+      const id = document.getElementById('bmId').value;
+      const payload = {
+        title: document.getElementById('bmTitle').value.trim(),
+        type: document.getElementById('bmType').value,
+        target: document.getElementById('bmTarget').value.trim(),
+        category: document.getElementById('bmCategory').value.trim() || 'General',
+        tags: document.getElementById('bmTags').value.trim(),
+        added_by: document.getElementById('bmAddedBy').value.trim() || 'Team',
+        description: document.getElementById('bmDesc').value.trim(),
+      };
+      const url = id ? `/api/bookmarks/${id}` : '/api/bookmarks';
+      const method = id ? 'PUT' : 'POST';
+      const res = await fetch(url, {
+        method,
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      });
+      if (res.ok) {
+        closeModal();
+        await loadBookmarks();
+        showToast(id ? 'Bookmark updated' : 'Bookmark added');
+      }
+    }
+
+    async function deleteBookmark(id) {
+      if (!confirm('Delete this bookmark for the team?')) return;
+      const res = await fetch(`/api/bookmarks/${id}`, { method: 'DELETE' });
+      if (res.ok) {
+        await loadBookmarks();
+        showToast('Bookmark deleted');
+      }
+    }
+
+    function exportBookmarks() {
+      const blob = new Blob([JSON.stringify(bookmarks, null, 2)], { type: 'application/json' });
+      const a = document.createElement('a');
+      a.href = URL.createObjectURL(blob);
+      a.download = 'team-bookmarks.json';
+      a.click();
+    }
+
+    // --- Browser Import (Preview + Permission Flow) ---
+    async function openImportModal() {
+      previewItems = [];
+      document.getElementById('previewSection').style.display = 'none';
+      document.getElementById('importFileInput').value = '';
+      document.getElementById('previewSearch').value = '';
+      updateConfirmButton();
+      document.getElementById('importModal').showModal();
+
+      if (isLocalHost) {
+        const res = await fetch('/api/import/browser-profiles');
+        if (res.ok) {
+          const profiles = await res.json();
+          const sec = document.getElementById('hostProfilesSection');
+          const box = document.getElementById('profileButtons');
+          if (profiles.length) {
+            sec.style.display = 'block';
+            box.innerHTML = profiles.map((p, idx) =>
+              `<button type="button" class="btn btn-secondary btn-sm" onclick="previewBrowserProfile('${escapeHtml(p.browser)}', '${escapeHtml(p.profile)}')">
+                Scan ${escapeHtml(p.browser_label)} (${escapeHtml(p.profile)})
+              </button>`
+            ).join('');
+          } else {
+            sec.style.display = 'none';
+          }
+        }
+      }
+    }
+
+    function closeImportModal() {
+      document.getElementById('importModal').close();
+    }
+
+    async function previewBrowserProfile(browser, profile) {
+      const res = await fetch('/api/import/preview-browser', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ browser, profile }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        showToast(data.error || 'Could not read browser profile');
+        return;
+      }
+      setPreviewItems(data.items || []);
+    }
+
+    function handleImportFile(e) {
+      const file = e.target.files[0];
+      if (!file) return;
+      const reader = new FileReader();
+      reader.onload = async (ev) => {
+        const res = await fetch('/api/import/preview-file', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ content: ev.target.result, filename: file.name }),
+        });
+        const data = await res.json();
+        if (!res.ok) {
+          showToast(data.error || 'Could not parse bookmark file');
+          return;
+        }
+        setPreviewItems(data.items || []);
+      };
+      reader.readAsText(file);
+    }
+
+    function setPreviewItems(items) {
+      previewItems = items.map((it, idx) => ({
+        ...it,
+        _idx: idx,
+        selected: !it.already_exists,
+      }));
+      document.getElementById('previewSection').style.display = 'block';
+      renderPreview();
+    }
+
+    function renderPreview() {
+      const q = document.getElementById('previewSearch').value.trim().toLowerCase();
+      const list = document.getElementById('previewList');
+      const filtered = previewItems.filter(it =>
+        !q || (it.title + ' ' + it.target + ' ' + it.category).toLowerCase().includes(q)
+      );
+
+      if (!filtered.length) {
+        list.innerHTML = '<div style="padding:16px; color:var(--muted); text-align:center;">No bookmarks found.</div>';
+      } else {
+        list.innerHTML = filtered.map(it => `
+          <label class="preview-item">
+            <input type="checkbox" ${it.selected ? 'checked' : ''} onchange="togglePreviewItem(${it._idx}, this.checked)" />
+            <div class="preview-info">
+              <div class="preview-title">
+                ${escapeHtml(it.title)}
+                ${it.already_exists ? '<span class="badge badge-dup" style="margin-left:6px;">Already Added</span>' : ''}
+              </div>
+              <div class="preview-url">${escapeHtml(it.target)}</div>
+              <div class="preview-cat">Folder: ${escapeHtml(it.category)}</div>
+            </div>
+          </label>
+        `).join('');
+      }
+      updateConfirmButton();
+    }
+
+    function togglePreviewItem(idx, checked) {
+      if (previewItems[idx]) previewItems[idx].selected = checked;
+      updateConfirmButton();
+    }
+
+    function toggleAllPreview(selectNew) {
+      previewItems.forEach(it => {
+        it.selected = selectNew ? !it.already_exists : false;
+      });
+      renderPreview();
+    }
+
+    function updateConfirmButton() {
+      const selectedCount = previewItems.filter(it => it.selected).length;
+      const btn = document.getElementById('confirmImportBtn');
+      btn.textContent = `Approve & Add Selected (${selectedCount})`;
+      btn.disabled = selectedCount === 0;
+      document.getElementById('previewCount').textContent =
+        previewItems.length ? `${selectedCount} of ${previewItems.length} selected` : '';
+    }
+
+    async function confirmImport() {
+      const chosen = previewItems.filter(it => it.selected);
+      if (!chosen.length) return;
+      if (!confirm(`Permission check: Add ${chosen.length} selected bookmark(s) to the shared TeamBookmarker database?`)) {
+        return;
+      }
+      const addedBy = document.getElementById('importAddedBy').value.trim() || 'Team';
+      const categoryOverride = document.getElementById('importCategoryOverride').value.trim();
+      const res = await fetch('/api/import/confirm', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          approved: true,
+          added_by: addedBy,
+          category_override: categoryOverride,
+          items: chosen,
+        }),
+      });
+      const data = await res.json();
+      if (res.ok) {
+        closeImportModal();
+        await loadBookmarks();
+        showToast(`Added ${data.added_count} bookmark(s) to TeamBookmarker!`);
+      } else {
+        showToast(data.error || 'Import failed');
+      }
+    }
+
+    loadServerInfo();
+    loadBookmarks();
+  </script>
+</body>
+</html>
+"""
+
+
+class BookmarkHandler(BaseHTTPRequestHandler):
+    db_path = DB_PATH
+    share_url = ""
+
+    def log_message(self, format, *args):
+        sys.stdout.write(f"[{self.log_date_time_string()}] {self.client_address[0]} - {format % args}\n")
+        sys.stdout.flush()
+
+    def _send_json(self, status: int, data) -> None:
+        body = json.dumps(data).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _read_json(self) -> dict:
+        length = int(self.headers.get("Content-Length", "0"))
+        if length <= 0:
+            return {}
+        raw = self.rfile.read(length)
+        return json.loads(raw.decode("utf-8"))
+
+    def _is_localhost(self) -> bool:
+        return self.client_address[0] in ("127.0.0.1", "::1")
+
+    def _annotate_existing(self, items: list) -> list:
+        with DB_LOCK:
+            conn = get_connection(self.db_path)
+            try:
+                existing = {
+                    row["target"].strip().lower()
+                    for row in conn.execute("SELECT target FROM bookmarks").fetchall()
+                }
+            finally:
+                conn.close()
+        for it in items:
+            it["already_exists"] = it["target"].strip().lower() in existing
+        return items
+
+    def do_GET(self):
+        parsed = urlparse(self.path)
+        if parsed.path == "/":
+            body = HTML_PAGE.encode("utf-8")
+            self.send_response(HTTPStatus.OK)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
+
+        if parsed.path == "/api/info":
+            self._send_json(
+                HTTPStatus.OK,
+                {
+                    "share_url": self.share_url,
+                    "hostname": socket.gethostname(),
+                    "is_localhost": self._is_localhost(),
+                },
+            )
+            return
+
+        if parsed.path == "/api/import/browser-profiles":
+            if not self._is_localhost():
+                self._send_json(HTTPStatus.FORBIDDEN, {"error": "Only host machine can inspect local browser profiles"})
+                return
+            profiles = discover_browser_profiles()
+            self._send_json(
+                HTTPStatus.OK,
+                [
+                    {
+                        "browser": p["browser"],
+                        "browser_label": p["browser_label"],
+                        "profile": p["profile"],
+                    }
+                    for p in profiles
+                ],
+            )
+            return
+
+        if parsed.path == "/api/bookmarks":
+            with DB_LOCK:
+                conn = get_connection(self.db_path)
+                try:
+                    rows = conn.execute(
+                        "SELECT * FROM bookmarks ORDER BY id DESC"
+                    ).fetchall()
+                    self._send_json(HTTPStatus.OK, [dict(r) for r in rows])
+                finally:
+                    conn.close()
+            return
+
+        self._send_json(HTTPStatus.NOT_FOUND, {"error": "Not found"})
+
+    def do_POST(self):
+        parsed = urlparse(self.path)
+
+        if parsed.path == "/api/import/preview-browser":
+            if not self._is_localhost():
+                self._send_json(HTTPStatus.FORBIDDEN, {"error": "Only host machine can read local browser bookmarks"})
+                return
+            try:
+                data = self._read_json()
+            except json.JSONDecodeError:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Invalid JSON"})
+                return
+
+            browser = data.get("browser", "")
+            profile = data.get("profile", "")
+            matches = [
+                p for p in discover_browser_profiles()
+                if p["browser"] == browser and p["profile"] == profile
+            ]
+            if not matches:
+                self._send_json(HTTPStatus.NOT_FOUND, {"error": "Browser profile not found"})
+                return
+            try:
+                with open(matches[0]["path"], "r", encoding="utf-8") as f:
+                    raw = f.read()
+                items = parse_chromium_bookmarks_json(raw, matches[0]["browser_label"])
+                self._send_json(HTTPStatus.OK, {"items": self._annotate_existing(items)})
+            except Exception as exc:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+            return
+
+        if parsed.path == "/api/import/preview-file":
+            try:
+                data = self._read_json()
+            except json.JSONDecodeError:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Invalid JSON"})
+                return
+            content = data.get("content") or ""
+            filename = data.get("filename") or "Browser File"
+            try:
+                items = parse_bookmark_content(content, filename)
+                self._send_json(HTTPStatus.OK, {"items": self._annotate_existing(items)})
+            except Exception as exc:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": f"Failed to parse bookmark file: {exc}"})
+            return
+
+        if parsed.path == "/api/import/confirm":
+            try:
+                data = self._read_json()
+            except json.JSONDecodeError:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Invalid JSON"})
+                return
+            if not data.get("approved"):
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Explicit user approval is required"})
+                return
+            items = data.get("items") or []
+            added_by = (data.get("added_by") or "Team").strip() or "Team"
+            cat_override = (data.get("category_override") or "").strip()
+            created_at = datetime.now(timezone.utc).isoformat()
+            added_count = 0
+
+            with DB_LOCK:
+                conn = get_connection(self.db_path)
+                try:
+                    for it in items:
+                        title = (it.get("title") or "").strip()
+                        target = (it.get("target") or "").strip()
+                        if not title or not target:
+                            continue
+                        btype = infer_bookmark_type(target, it.get("type", ""))
+                        category = cat_override or (it.get("category") or "General").strip()
+                        tags = (it.get("tags") or "").strip()
+                        desc = (it.get("description") or "").strip()
+                        conn.execute(
+                            """
+                            INSERT INTO bookmarks (title, target, type, category, tags, description, added_by, created_at)
+                            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                            """,
+                            (title, target, btype, category, tags, desc, added_by, created_at),
+                        )
+                        added_count += 1
+                    conn.commit()
+                finally:
+                    conn.close()
+
+            self._send_json(HTTPStatus.CREATED, {"added_count": added_count})
+            return
+
+        if parsed.path == "/api/bookmarks":
+            try:
+                data = self._read_json()
+            except json.JSONDecodeError:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Invalid JSON"})
+                return
+
+            title = (data.get("title") or "").strip()
+            target = (data.get("target") or "").strip()
+            if not title or not target:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "title and target are required"})
+                return
+
+            btype = infer_bookmark_type(target, data.get("type", ""))
+            category = (data.get("category") or "General").strip()
+            tags = (data.get("tags") or "").strip()
+            description = (data.get("description") or "").strip()
+            added_by = (data.get("added_by") or "Team").strip()
+            created_at = datetime.now(timezone.utc).isoformat()
+
+            with DB_LOCK:
+                conn = get_connection(self.db_path)
+                try:
+                    cur = conn.execute(
+                        """
+                        INSERT INTO bookmarks (title, target, type, category, tags, description, added_by, created_at)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (title, target, btype, category, tags, description, added_by, created_at),
+                    )
+                    conn.commit()
+                    row = conn.execute(
+                        "SELECT * FROM bookmarks WHERE id = ?", (cur.lastrowid,)
+                    ).fetchone()
+                    self._send_json(HTTPStatus.CREATED, dict(row))
+                finally:
+                    conn.close()
+            return
+
+        m = re.match(r"^/api/bookmarks/(\d+)/open$", parsed.path)
+        if m:
+            if not self._is_localhost():
+                self._send_json(HTTPStatus.FORBIDDEN, {"error": "Only host machine can open local paths"})
+                return
+            bm_id = int(m.group(1))
+            with DB_LOCK:
+                conn = get_connection(self.db_path)
+                try:
+                    row = conn.execute("SELECT target FROM bookmarks WHERE id = ?", (bm_id,)).fetchone()
+                finally:
+                    conn.close()
+            if not row:
+                self._send_json(HTTPStatus.NOT_FOUND, {"error": "Bookmark not found"})
+                return
+            target = row["target"]
+            try:
+                if sys.platform == "win32":
+                    os.startfile(target)  # noqa: S606
+                else:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Local open is supported on Windows hosts"})
+                    return
+                self._send_json(HTTPStatus.OK, {"status": "opened"})
+            except OSError as exc:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+            return
+
+        self._send_json(HTTPStatus.NOT_FOUND, {"error": "Not found"})
+
+    def do_PUT(self):
+        parsed = urlparse(self.path)
+        m = re.match(r"^/api/bookmarks/(\d+)$", parsed.path)
+        if not m:
+            self._send_json(HTTPStatus.NOT_FOUND, {"error": "Not found"})
+            return
+
+        bm_id = int(m.group(1))
+        try:
+            data = self._read_json()
+        except json.JSONDecodeError:
+            self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Invalid JSON"})
+            return
+
+        title = (data.get("title") or "").strip()
+        target = (data.get("target") or "").strip()
+        if not title or not target:
+            self._send_json(HTTPStatus.BAD_REQUEST, {"error": "title and target are required"})
+            return
+
+        btype = infer_bookmark_type(target, data.get("type", ""))
+        category = (data.get("category") or "General").strip()
+        tags = (data.get("tags") or "").strip()
+        description = (data.get("description") or "").strip()
+        added_by = (data.get("added_by") or "Team").strip()
+
+        with DB_LOCK:
+            conn = get_connection(self.db_path)
+            try:
+                cur = conn.execute(
+                    """
+                    UPDATE bookmarks
+                    SET title = ?, target = ?, type = ?, category = ?, tags = ?, description = ?, added_by = ?
+                    WHERE id = ?
+                    """,
+                    (title, target, btype, category, tags, description, added_by, bm_id),
+                )
+                conn.commit()
+                if cur.rowcount == 0:
+                    self._send_json(HTTPStatus.NOT_FOUND, {"error": "Bookmark not found"})
+                    return
+                row = conn.execute("SELECT * FROM bookmarks WHERE id = ?", (bm_id,)).fetchone()
+                self._send_json(HTTPStatus.OK, dict(row))
+            finally:
+                conn.close()
+
+    def do_DELETE(self):
+        parsed = urlparse(self.path)
+        m = re.match(r"^/api/bookmarks/(\d+)$", parsed.path)
+        if not m:
+            self._send_json(HTTPStatus.NOT_FOUND, {"error": "Not found"})
+            return
+
+        bm_id = int(m.group(1))
+        with DB_LOCK:
+            conn = get_connection(self.db_path)
+            try:
+                cur = conn.execute("DELETE FROM bookmarks WHERE id = ?", (bm_id,))
+                conn.commit()
+                if cur.rowcount == 0:
+                    self._send_json(HTTPStatus.NOT_FOUND, {"error": "Bookmark not found"})
+                    return
+                self._send_json(HTTPStatus.OK, {"deleted": bm_id})
+            finally:
+                conn.close()
+
+
+def run_server(host: str = "0.0.0.0", port: int = 8080, open_browser: bool = True) -> None:
+    init_db(DB_PATH)
+    lan_ip = get_lan_ip()
+    share_url = f"http://{lan_ip}:{port}"
+    BookmarkHandler.share_url = share_url
+    BookmarkHandler.db_path = DB_PATH
+
+    server = ThreadingHTTPServer((host, port), BookmarkHandler)
+    print("=" * 60)
+    print("TeamBookmarker is running!")
+    print(f"  Local URL : http://localhost:{port}")
+    print(f"  Team Link : {share_url}")
+    print(f"  Hostname  : http://{socket.gethostname()}:{port}")
+    print(f"  Database  : {DB_PATH}")
+    print("=" * 60)
+    print("Press Ctrl+C to stop.")
+
+    if open_browser:
+        threading.Timer(0.8, lambda: webbrowser.open(f"http://localhost:{port}")).start()
+
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        print("\nShutting down TeamBookmarker...")
+    finally:
+        server.server_close()
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description="Self-hosted Windows Team Bookmark Manager")
+    parser.add_argument("--host", default="0.0.0.0", help="Host interface to bind (default: 0.0.0.0)")
+    parser.add_argument("--port", type=int, default=8080, help="Port to listen on (default: 8080)")
+    parser.add_argument("--no-browser", action="store_true", help="Do not auto-open browser on startup")
+    args = parser.parse_args()
+    run_server(host=args.host, port=args.port, open_browser=not args.no_browser)
