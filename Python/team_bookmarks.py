@@ -3,11 +3,12 @@
 TeamBookmarker - Self-Hosted Windows Team Bookmark Manager
 Zero-dependency Python 3 web application for bookmarking URLs, Windows folders,
 local file paths, and UNC network shares, shareable across your local team network.
-Includes permission-gated import from Google Chrome and Microsoft Edge bookmarks.
+Includes permission-gated import from Google Chrome and Microsoft Edge bookmarks
+and automatic merging of same-website links into a folder-like structure.
 
 Usage:
-    python team_bookmarks-v2.py
-    python team_bookmarks-v2.py --port 8080 --host 0.0.0.0
+    python team_bookmarks-v4.py
+    python team_bookmarks-v4.py --port 8080 --host 0.0.0.0
 """
 
 import argparse
@@ -56,6 +57,20 @@ def infer_bookmark_type(target: str, explicit_type: str = "") -> str:
             return "file"
         return "folder"
     return "link"
+
+
+def extract_website_host(target: str) -> str:
+    """Extract normalized website hostname (stripping leading www.) for grouping."""
+    t = (target or "").strip()
+    if not t:
+        return "other"
+    if not re.match(r"^[a-zA-Z][a-zA-Z0-9+.-]*://", t):
+        t = "http://" + t
+    parsed = urlparse(t)
+    host = (parsed.hostname or "").lower()
+    if host.startswith("www."):
+        host = host[4:]
+    return host or "other"
 
 
 def init_db(db_path: str = DB_PATH) -> None:
@@ -263,7 +278,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
       line-height: 1.5;
       min-height: 100vh;
     }
-    .container { max-width: 1120px; margin: 0 auto; padding: 24px 20px 60px; }
+    .container { max-width: 1140px; margin: 0 auto; padding: 24px 20px 60px; }
     header {
       display: flex; flex-wrap: wrap; justify-content: space-between;
       align-items: center; gap: 16px; margin-bottom: 20px;
@@ -297,7 +312,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
 
     .controls {
       display: flex; flex-wrap: wrap; gap: 10px; align-items: center;
-      margin-bottom: 16px;
+      margin-bottom: 14px;
     }
     .search-box {
       flex: 1; min-width: 240px;
@@ -307,13 +322,31 @@ HTML_PAGE = r"""<!DOCTYPE html>
     }
     .search-box:focus { border-color: var(--accent); }
 
-    .tabs { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 18px; }
+    .filter-bar {
+      display: flex; flex-wrap: wrap; justify-content: space-between;
+      align-items: center; gap: 12px; margin-bottom: 18px;
+    }
+    .tabs { display: flex; flex-wrap: wrap; gap: 8px; }
     .tab {
       background: var(--surface); color: var(--muted); border: 1px solid var(--border);
       padding: 6px 14px; border-radius: 999px; font-size: 0.85rem;
       cursor: pointer; font-weight: 500;
     }
     .tab.active { background: var(--accent); color: #0f172a; border-color: var(--accent); font-weight: 700; }
+
+    .view-controls {
+      display: flex; flex-wrap: wrap; align-items: center; gap: 8px;
+    }
+    .segmented {
+      display: inline-flex; background: var(--surface); border: 1px solid var(--border);
+      border-radius: 9px; padding: 3px; gap: 2px;
+    }
+    .seg-btn {
+      border: none; background: transparent; color: var(--muted);
+      padding: 5px 12px; border-radius: 6px; font-size: 0.82rem;
+      font-weight: 600; cursor: pointer;
+    }
+    .seg-btn.active { background: var(--accent); color: #0f172a; }
 
     .grid {
       display: grid; grid-template-columns: repeat(auto-fill, minmax(330px, 1fr));
@@ -335,6 +368,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
     .badge-folder { background: rgba(251, 191, 36, 0.15); color: var(--amber); }
     .badge-file { background: rgba(167, 139, 250, 0.15); color: var(--purple); }
     .badge-dup { background: rgba(148, 163, 184, 0.2); color: var(--muted); }
+    .badge-merged { background: rgba(52, 211, 153, 0.15); color: var(--green); }
     .card h3 { font-size: 1.05rem; font-weight: 600; margin-bottom: 4px; word-break: break-word; }
     .target-path {
       font-family: Consolas, monospace; font-size: 0.8rem; color: var(--muted);
@@ -351,6 +385,62 @@ HTML_PAGE = r"""<!DOCTYPE html>
       padding: 2px 7px; border-radius: 5px; color: #cbd5e1;
     }
     .card-actions { display: flex; flex-wrap: wrap; gap: 8px; padding-top: 10px; border-top: 1px solid #293548; }
+
+    /* Website Folder-Like Structure */
+    .folder-stack { display: flex; flex-direction: column; gap: 12px; }
+    .folder-box {
+      background: var(--surface); border: 1px solid var(--border);
+      border-radius: 12px; overflow: hidden;
+    }
+    .folder-header {
+      display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center;
+      gap: 10px; padding: 13px 16px; cursor: pointer;
+      background: rgba(30, 41, 59, 0.95); user-select: none;
+      transition: background 0.15s;
+    }
+    .folder-header:hover { background: var(--surface-hover); }
+    .folder-title-wrap {
+      display: flex; align-items: center; gap: 10px; min-width: 0; flex: 1;
+    }
+    .folder-chevron {
+      font-size: 0.85rem; color: var(--muted); width: 16px; text-align: center;
+      transition: transform 0.15s;
+    }
+    .folder-icon { font-size: 1.15rem; }
+    .folder-name {
+      font-size: 1rem; font-weight: 700; color: var(--text);
+      word-break: break-all;
+    }
+    .folder-count {
+      font-size: 0.76rem; font-weight: 700; padding: 2px 9px; border-radius: 999px;
+      background: rgba(56, 189, 248, 0.15); color: var(--accent);
+    }
+    .folder-actions { display: flex; align-items: center; gap: 8px; }
+    .folder-items {
+      border-top: 1px solid var(--border);
+      background: rgba(15, 23, 42, 0.45);
+    }
+    .folder-row {
+      display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center;
+      gap: 12px; padding: 12px 16px 12px 42px;
+      border-bottom: 1px solid #1e293b;
+    }
+    .folder-row:last-child { border-bottom: none; }
+    .folder-row:hover { background: rgba(39, 53, 73, 0.45); }
+    .folder-row-main { flex: 1; min-width: 240px; }
+    .folder-row-title {
+      display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
+      font-weight: 600; font-size: 0.95rem; margin-bottom: 3px;
+    }
+    .folder-row-url {
+      font-family: Consolas, monospace; font-size: 0.79rem; color: var(--muted);
+      word-break: break-all;
+    }
+    .folder-row-meta {
+      display: flex; flex-wrap: wrap; gap: 6px; align-items: center;
+      font-size: 0.75rem; color: var(--muted); margin-top: 5px;
+    }
+    .folder-row-actions { display: flex; flex-wrap: wrap; gap: 6px; }
 
     .empty {
       text-align: center; padding: 48px 20px; color: var(--muted);
@@ -426,20 +516,33 @@ HTML_PAGE = r"""<!DOCTYPE html>
     </header>
 
     <div class="controls">
-      <input id="searchInput" class="search-box" type="text" placeholder="Search by title, path, category, tag, or author..." oninput="render()" />
+      <input id="searchInput" class="search-box" type="text" placeholder="Search by title, URL/path, website, category, tag, or author..." oninput="render()" />
       <button class="btn btn-primary" onclick="openModal()">+ Add Bookmark</button>
       <button class="btn btn-secondary" onclick="openImportModal()">Import Chrome / Edge</button>
       <button class="btn btn-secondary" onclick="exportBookmarks()">Export JSON</button>
     </div>
 
-    <div class="tabs" id="typeTabs">
-      <button class="tab active" data-type="all" onclick="setTypeFilter('all', this)">All</button>
-      <button class="tab" data-type="link" onclick="setTypeFilter('link', this)">Web Links</button>
-      <button class="tab" data-type="folder" onclick="setTypeFilter('folder', this)">Windows Folders</button>
-      <button class="tab" data-type="file" onclick="setTypeFilter('file', this)">Files</button>
+    <div class="filter-bar">
+      <div class="tabs" id="typeTabs">
+        <button class="tab active" data-type="all" onclick="setTypeFilter('all', this)">All</button>
+        <button class="tab" data-type="link" onclick="setTypeFilter('link', this)">Web Links</button>
+        <button class="tab" data-type="folder" onclick="setTypeFilter('folder', this)">Windows Folders</button>
+        <button class="tab" data-type="file" onclick="setTypeFilter('file', this)">Files</button>
+      </div>
+
+      <div class="view-controls">
+        <div class="segmented" title="Auto-merge links from the same website into folders">
+          <button class="seg-btn active" id="viewFoldersBtn" onclick="setViewMode('folders')">Website Folders</button>
+          <button class="seg-btn" id="viewGridBtn" onclick="setViewMode('grid')">Cards</button>
+        </div>
+        <div id="folderExpandControls" style="display:flex; gap:6px;">
+          <button class="btn btn-secondary btn-sm" onclick="expandAllFolders(true)">Expand All</button>
+          <button class="btn btn-secondary btn-sm" onclick="expandAllFolders(false)">Collapse All</button>
+        </div>
+      </div>
     </div>
 
-    <div id="bookmarkGrid" class="grid"></div>
+    <div id="bookmarkContainer"></div>
   </div>
 
   <!-- Add / Edit Modal -->
@@ -543,6 +646,14 @@ HTML_PAGE = r"""<!DOCTYPE html>
   <script>
     let bookmarks = [];
     let activeType = 'all';
+    let viewMode = localStorage.getItem('tb_view_mode') || 'folders';
+    let collapsedFolders = new Set((() => {
+      try { return JSON.parse(localStorage.getItem('tb_collapsed_folders') || '[]'); }
+      catch (e) { return []; }
+    })());
+    function saveCollapsedState() {
+      localStorage.setItem('tb_collapsed_folders', JSON.stringify(Array.from(collapsedFolders)));
+    }
     let isLocalHost = false;
     let previewItems = [];
 
@@ -563,6 +674,15 @@ HTML_PAGE = r"""<!DOCTYPE html>
       activeType = type;
       document.querySelectorAll('#typeTabs .tab').forEach(t => t.classList.remove('active'));
       el.classList.add('active');
+      render();
+    }
+
+    function setViewMode(mode) {
+      viewMode = mode;
+      localStorage.setItem('tb_view_mode', mode);
+      document.getElementById('viewFoldersBtn').classList.toggle('active', mode === 'folders');
+      document.getElementById('viewGridBtn').classList.toggle('active', mode === 'grid');
+      document.getElementById('folderExpandControls').style.display = mode === 'folders' ? 'flex' : 'none';
       render();
     }
 
@@ -604,6 +724,64 @@ HTML_PAGE = r"""<!DOCTYPE html>
       else showToast(data.error || 'Could not open path');
     }
 
+    function getWebsiteFolderKey(bm) {
+      if (bm.type === 'link') {
+        try {
+          const raw = /^https?:\/\//i.test(bm.target) ? bm.target : 'http://' + bm.target;
+          let host = new URL(raw).hostname.toLowerCase();
+          if (host.startsWith('www.')) host = host.slice(4);
+          return { key: `site:${host}`, label: host || 'Other Links', icon: '🌐', kind: 'website' };
+        } catch (e) {
+          return { key: 'site:other', label: 'Other Links', icon: '🌐', kind: 'website' };
+        }
+      }
+      const t = (bm.target || '').trim();
+      if (t.startsWith('\\\\')) {
+        const parts = t.slice(2).split('\\').filter(Boolean);
+        const server = parts[0] || 'Network Share';
+        return { key: `unc:${server.toLowerCase()}`, label: `\\\\${server}`, icon: '🖥️', kind: 'path' };
+      }
+      const driveMatch = t.match(/^([A-Za-z]):\\/);
+      if (driveMatch) {
+        const drive = driveMatch[1].toUpperCase();
+        return { key: `drive:${drive}`, label: `Local Drive (${drive}:\\)`, icon: '📁', kind: 'path' };
+      }
+      return { key: 'path:local', label: 'Windows Paths & Files', icon: '📁', kind: 'path' };
+    }
+
+    function copyBookmarkTarget(id) {
+      const bm = bookmarks.find(b => b.id === id);
+      if (bm) copyText(bm.target, 'Path copied! Paste in File Explorer or Win+R');
+    }
+
+    function toggleFolder(folderKey) {
+      if (!folderKey) return;
+      if (collapsedFolders.has(folderKey)) collapsedFolders.delete(folderKey);
+      else collapsedFolders.add(folderKey);
+      saveCollapsedState();
+      render();
+    }
+
+    function expandAllFolders(expand) {
+      if (expand) {
+        collapsedFolders.clear();
+      } else {
+        bookmarks.forEach(b => collapsedFolders.add(getWebsiteFolderKey(b).key));
+      }
+      saveCollapsedState();
+      render();
+    }
+
+    function copyFolderLinks(folderKey, event) {
+      event.stopPropagation();
+      const targets = bookmarks
+        .filter(b => getWebsiteFolderKey(b).key === folderKey)
+        .map(b => b.target);
+      if (targets.length) {
+        copyText(targets.join('\n'), `Copied ${targets.length} link(s) from folder!`);
+      }
+    }
+
     function render() {
       const q = document.getElementById('searchInput').value.trim().toLowerCase();
       const filtered = bookmarks.filter(b => {
@@ -613,15 +791,105 @@ HTML_PAGE = r"""<!DOCTYPE html>
           .some(v => (v || '').toLowerCase().includes(q));
       });
 
-      const grid = document.getElementById('bookmarkGrid');
+      const container = document.getElementById('bookmarkContainer');
       if (!filtered.length) {
-        grid.innerHTML = `<div class="empty" style="grid-column: 1 / -1;">
+        container.innerHTML = `<div class="empty">
           No bookmarks match your filter. Click <strong>+ Add Bookmark</strong> or <strong>Import Chrome / Edge</strong>.
         </div>`;
         return;
       }
 
-      grid.innerHTML = filtered.map(b => {
+      if (viewMode === 'folders') {
+        renderFolderView(container, filtered);
+      } else {
+        renderGridView(container, filtered);
+      }
+    }
+
+    function renderFolderView(container, filtered) {
+      const groupsMap = new Map();
+      for (const b of filtered) {
+        const info = getWebsiteFolderKey(b);
+        if (!groupsMap.has(info.key)) {
+          groupsMap.set(info.key, { ...info, items: [] });
+        }
+        groupsMap.get(info.key).items.push(b);
+      }
+
+      // Sort folders: multi-item folders first (by count desc), then alphabetically
+      const groups = Array.from(groupsMap.values()).sort((a, b) => {
+        if (b.items.length !== a.items.length) return b.items.length - a.items.length;
+        return a.label.localeCompare(b.label);
+      });
+
+      container.innerHTML = `<div class="folder-stack">` + groups.map(g => {
+        const isCollapsed = collapsedFolders.has(g.key);
+        const countLabel = g.items.length === 1 ? '1 item' : `${g.items.length} items`;
+        const mergedBadge = g.items.length > 1
+          ? `<span class="badge badge-merged">Auto-Merged</span>`
+          : '';
+
+        const rowsHtml = isCollapsed ? '' : `<div class="folder-items">` + g.items.map(b => {
+          const badgeClass = `badge-${b.type}`;
+          const tagsHtml = (b.tags || '').split(',').map(t => t.trim()).filter(Boolean)
+            .map(t => `<span class="tag">#${escapeHtml(t)}</span>`).join('');
+
+          const primaryAction = b.type === 'link'
+            ? `<a class="btn btn-primary btn-sm" href="${escapeHtml(b.target)}" target="_blank" rel="noopener noreferrer" style="text-decoration:none;">Open Link</a>`
+            : `<button class="btn btn-primary btn-sm" onclick="copyBookmarkTarget(${b.id})">Copy Path</button>`;
+
+          const hostOpenBtn = (isLocalHost && b.type !== 'link')
+            ? `<button class="btn btn-secondary btn-sm" onclick="openOnHost(${b.id})">Open Local</button>`
+            : '';
+
+          return `
+            <div class="folder-row">
+              <div class="folder-row-main">
+                <div class="folder-row-title">
+                  <span>${escapeHtml(b.title)}</span>
+                  <span class="badge ${badgeClass}">${escapeHtml(b.type)}</span>
+                </div>
+                <div class="folder-row-url">${escapeHtml(b.target)}</div>
+                ${b.description ? `<div style="font-size:0.82rem; color:#cbd5e1; margin-top:3px;">${escapeHtml(b.description)}</div>` : ''}
+                <div class="folder-row-meta">
+                  <span class="tag">${escapeHtml(b.category)}</span>
+                  ${tagsHtml}
+                  <span>by ${escapeHtml(b.added_by)}</span>
+                </div>
+              </div>
+              <div class="folder-row-actions">
+                ${primaryAction}
+                ${hostOpenBtn}
+                <button class="btn btn-secondary btn-sm" onclick="editBookmark(${b.id})">Edit</button>
+                <button class="btn btn-danger btn-sm" onclick="deleteBookmark(${b.id})">Delete</button>
+              </div>
+            </div>
+          `;
+        }).join('') + `</div>`;
+
+        return `
+          <div class="folder-box">
+            <div class="folder-header" role="button" tabindex="0" aria-expanded="${!isCollapsed}" data-folder-key="${escapeHtml(g.key)}" onclick="toggleFolder(this.dataset.folderKey)" onkeydown="if(event.key==='Enter'||event.key===' '){event.preventDefault();toggleFolder(this.dataset.folderKey);}">
+              <div class="folder-title-wrap">
+                <span class="folder-chevron">${isCollapsed ? '▶' : '▼'}</span>
+                <span class="folder-icon">${g.icon}</span>
+                <span class="folder-name">${escapeHtml(g.label)}</span>
+                <span class="folder-count">${countLabel}</span>
+                ${mergedBadge}
+              </div>
+              <div class="folder-actions">
+                <button class="btn btn-secondary btn-sm" data-folder-key="${escapeHtml(g.key)}" onclick="copyFolderLinks(this.dataset.folderKey, event)">Copy All</button>
+                <button class="btn btn-secondary btn-sm" data-folder-key="${escapeHtml(g.key)}" onclick="event.stopPropagation(); toggleFolder(this.dataset.folderKey)">${isCollapsed ? 'Expand' : 'Collapse'}</button>
+              </div>
+            </div>
+            ${rowsHtml}
+          </div>
+        `;
+      }).join('') + `</div>`;
+    }
+
+    function renderGridView(container, filtered) {
+      container.innerHTML = `<div class="grid">` + filtered.map(b => {
         const badgeClass = `badge-${b.type}`;
         const tagsHtml = (b.tags || '').split(',').map(t => t.trim()).filter(Boolean)
           .map(t => `<span class="tag">#${escapeHtml(t)}</span>`).join('');
@@ -630,7 +898,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
         if (b.type === 'link') {
           primaryAction = `<a class="btn btn-primary btn-sm" href="${escapeHtml(b.target)}" target="_blank" rel="noopener noreferrer" style="text-decoration:none;">Open Link</a>`;
         } else {
-          primaryAction = `<button class="btn btn-primary btn-sm" onclick='copyText(${JSON.stringify(b.target)}, "Path copied! Paste in File Explorer or Win+R")'>Copy Path</button>`;
+          primaryAction = `<button class="btn btn-primary btn-sm" onclick="copyBookmarkTarget(${b.id})">Copy Path</button>`;
         }
 
         const hostOpenBtn = (isLocalHost && b.type !== 'link')
@@ -660,7 +928,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
             </div>
           </div>
         `;
-      }).join('');
+      }).join('') + `</div>`;
     }
 
     function openModal(bm = null) {
@@ -881,6 +1149,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
       }
     }
 
+    setViewMode(viewMode);
     loadServerInfo();
     loadBookmarks();
   </script>
