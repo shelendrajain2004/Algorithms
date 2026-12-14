@@ -7,8 +7,8 @@ Includes permission-gated import from Google Chrome and Microsoft Edge bookmarks
 and automatic merging of same-website links into a folder-like structure.
 
 Usage:
-    python team_bookmarks-v7.py
-    python team_bookmarks-v7.py --port 8080 --host 0.0.0.0
+    python team_bookmarks-v8.py
+    python team_bookmarks-v8.py --port 8080 --host 0.0.0.0
 """
 
 import argparse
@@ -265,19 +265,139 @@ HTML_PAGE = r"""<!DOCTYPE html>
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>TeamBookmarker — Shared Links & Windows Paths</title>
   <style>
-    :root {
+    :root, [data-theme="dark"] {
       --bg: #0f172a;
       --surface: #1e293b;
       --surface-hover: #273549;
+      --sub-surface: rgba(15, 23, 42, 0.45);
+      --row-hover: rgba(39, 53, 73, 0.45);
+      --code-bg: rgba(15, 23, 42, 0.65);
+      --tag-bg: #0f172a;
       --border: #334155;
+      --border-subtle: #263244;
+      --border-hover: #475569;
       --text: #f1f5f9;
+      --text-secondary: #cbd5e1;
       --muted: #94a3b8;
       --accent: #38bdf8;
       --accent-hover: #0ea5e9;
+      --on-accent: #0f172a;
       --green: #34d399;
       --amber: #fbbf24;
       --purple: #a78bfa;
       --red: #f87171;
+      --notice-bg: rgba(56, 189, 248, 0.1);
+      --notice-border: rgba(56, 189, 248, 0.3);
+      --notice-text: #bae6fd;
+      --shadow: 0 20px 50px rgba(0, 0, 0, 0.55);
+    }
+
+    [data-theme="light"] {
+      --bg: #f1f5f9;
+      --surface: #ffffff;
+      --surface-hover: #f8fafc;
+      --sub-surface: #f8fafc;
+      --row-hover: #f1f5f9;
+      --code-bg: #f1f5f9;
+      --tag-bg: #e2e8f0;
+      --border: #cbd5e1;
+      --border-subtle: #e2e8f0;
+      --border-hover: #94a3b8;
+      --text: #0f172a;
+      --text-secondary: #334155;
+      --muted: #64748b;
+      --accent: #0284c7;
+      --accent-hover: #0369a1;
+      --on-accent: #ffffff;
+      --green: #059669;
+      --amber: #d97706;
+      --purple: #7c3aed;
+      --red: #dc2626;
+      --notice-bg: #e0f2fe;
+      --notice-border: #7dd3fc;
+      --notice-text: #075985;
+      --shadow: 0 18px 40px rgba(15, 23, 42, 0.15);
+    }
+
+    [data-theme="nord"] {
+      --bg: #2e3440;
+      --surface: #3b4252;
+      --surface-hover: #434c5e;
+      --sub-surface: rgba(46, 52, 64, 0.55);
+      --row-hover: rgba(76, 86, 106, 0.45);
+      --code-bg: #2e3440;
+      --tag-bg: #2e3440;
+      --border: #4c566a;
+      --border-subtle: #434c5e;
+      --border-hover: #81a1c1;
+      --text: #eceff4;
+      --text-secondary: #d8dee9;
+      --muted: #a5b1c2;
+      --accent: #88c0d0;
+      --accent-hover: #81a1c1;
+      --on-accent: #2e3440;
+      --green: #a3be8c;
+      --amber: #ebcb8b;
+      --purple: #b48ead;
+      --red: #bf616a;
+      --notice-bg: rgba(136, 192, 208, 0.12);
+      --notice-border: rgba(136, 192, 208, 0.35);
+      --notice-text: #d8dee9;
+      --shadow: 0 20px 50px rgba(0, 0, 0, 0.5);
+    }
+
+    [data-theme="emerald"] {
+      --bg: #081513;
+      --surface: #0f2420;
+      --surface-hover: #16332d;
+      --sub-surface: rgba(8, 21, 19, 0.55);
+      --row-hover: rgba(22, 51, 45, 0.65);
+      --code-bg: rgba(8, 21, 19, 0.7);
+      --tag-bg: #081513;
+      --border: #1e463e;
+      --border-subtle: #16332d;
+      --border-hover: #2dd4bf;
+      --text: #ecfdf5;
+      --text-secondary: #a7f3d0;
+      --muted: #6ee7b7;
+      --accent: #34d399;
+      --accent-hover: #10b981;
+      --on-accent: #052e16;
+      --green: #4ade80;
+      --amber: #fbbf24;
+      --purple: #a78bfa;
+      --red: #f87171;
+      --notice-bg: rgba(52, 211, 153, 0.12);
+      --notice-border: rgba(52, 211, 153, 0.35);
+      --notice-text: #a7f3d0;
+      --shadow: 0 20px 50px rgba(0, 0, 0, 0.6);
+    }
+
+    [data-theme="warm"] {
+      --bg: #faf6ef;
+      --surface: #ffffff;
+      --surface-hover: #f5efe6;
+      --sub-surface: #fcfaf6;
+      --row-hover: #f5efe6;
+      --code-bg: #f5efe6;
+      --tag-bg: #ede6da;
+      --border: #ded4c3;
+      --border-subtle: #ece4d8;
+      --border-hover: #b8a993;
+      --text: #292524;
+      --text-secondary: #57534e;
+      --muted: #78716c;
+      --accent: #c2410c;
+      --accent-hover: #9a3412;
+      --on-accent: #ffffff;
+      --green: #15803d;
+      --amber: #b45309;
+      --purple: #7e22ce;
+      --red: #b91c1c;
+      --notice-bg: #ffedd5;
+      --notice-border: #fdba74;
+      --notice-text: #7c2d12;
+      --shadow: 0 18px 40px rgba(41, 37, 36, 0.12);
     }
     * { box-sizing: border-box; margin: 0; padding: 0; }
     body {
@@ -286,6 +406,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
       color: var(--text);
       line-height: 1.5;
       min-height: 100vh;
+      transition: background-color 0.2s ease, color 0.2s ease;
     }
     .container { max-width: 1140px; margin: 0 auto; padding: 24px 20px 60px; }
     header {
@@ -301,6 +422,18 @@ HTML_PAGE = r"""<!DOCTYPE html>
       padding: 8px 14px; border-radius: 10px; font-size: 0.85rem;
     }
     .share-bar code { color: var(--accent); font-family: Consolas, monospace; }
+    .header-right { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
+    .theme-switcher {
+      display: flex; align-items: center; gap: 6px;
+      background: var(--surface); border: 1px solid var(--border);
+      padding: 5px 10px; border-radius: 10px; font-size: 0.85rem;
+    }
+    .theme-select {
+      background: transparent; color: var(--text); border: none;
+      font-size: 0.84rem; font-weight: 600; cursor: pointer; outline: none;
+      font-family: inherit;
+    }
+    .theme-select option { background: var(--surface); color: var(--text); }
     .btn {
       border: none; border-radius: 8px; padding: 8px 14px;
       font-size: 0.88rem; font-weight: 600; cursor: pointer;
@@ -309,12 +442,12 @@ HTML_PAGE = r"""<!DOCTYPE html>
     }
     .btn:active { transform: scale(0.98); }
     .btn:disabled { opacity: 0.5; cursor: not-allowed; }
-    .btn-primary { background: var(--accent); color: #0f172a; }
+    .btn-primary { background: var(--accent); color: var(--on-accent); }
     .btn-primary:hover:not(:disabled) { background: var(--accent-hover); }
-    .btn-success { background: var(--green); color: #0f172a; }
+    .btn-success { background: var(--green); color: var(--on-accent); }
     .btn-success:hover:not(:disabled) { background: #10b981; }
     .btn-secondary { background: var(--surface-hover); color: var(--text); border: 1px solid var(--border); }
-    .btn-secondary:hover:not(:disabled) { background: #334155; }
+    .btn-secondary:hover:not(:disabled) { background: var(--border-subtle); border-color: var(--border-hover); }
     .btn-danger { background: rgba(248, 113, 113, 0.15); color: var(--red); border: 1px solid rgba(248, 113, 113, 0.3); }
     .btn-danger:hover { background: rgba(248, 113, 113, 0.25); }
     .btn-sm { padding: 5px 10px; font-size: 0.8rem; }
@@ -341,7 +474,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
       padding: 6px 14px; border-radius: 999px; font-size: 0.85rem;
       cursor: pointer; font-weight: 500;
     }
-    .tab.active { background: var(--accent); color: #0f172a; border-color: var(--accent); font-weight: 700; }
+    .tab.active { background: var(--accent); color: var(--on-accent); border-color: var(--accent); font-weight: 700; }
 
     .view-controls {
       display: flex; flex-wrap: wrap; align-items: center; gap: 8px;
@@ -355,7 +488,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
       padding: 5px 12px; border-radius: 6px; font-size: 0.82rem;
       font-weight: 600; cursor: pointer;
     }
-    .seg-btn.active { background: var(--accent); color: #0f172a; }
+    .seg-btn.active { background: var(--accent); color: var(--on-accent); }
 
     .grid {
       display: grid; grid-template-columns: repeat(auto-fill, minmax(330px, 1fr));
@@ -367,7 +500,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
       display: flex; flex-direction: column; justify-content: space-between;
       transition: border-color 0.15s;
     }
-    .card:hover { border-color: #475569; }
+    .card:hover { border-color: var(--border-hover); }
     .card-top { display: flex; justify-content: space-between; align-items: flex-start; gap: 8px; margin-bottom: 8px; }
     .badge {
       font-size: 0.72rem; font-weight: 700; text-transform: uppercase;
@@ -389,19 +522,19 @@ HTML_PAGE = r"""<!DOCTYPE html>
     .card h3 { font-size: 1.05rem; font-weight: 600; margin-bottom: 4px; word-break: break-word; }
     .target-path {
       font-family: Consolas, monospace; font-size: 0.8rem; color: var(--muted);
-      background: rgba(15, 23, 42, 0.6); padding: 6px 9px; border-radius: 6px;
-      word-break: break-all; margin: 8px 0; border: 1px solid #293548;
+      background: var(--code-bg); padding: 6px 9px; border-radius: 6px;
+      word-break: break-all; margin: 8px 0; border: 1px solid var(--border-subtle);
     }
-    .desc { font-size: 0.86rem; color: #cbd5e1; margin-bottom: 10px; }
+    .desc { font-size: 0.86rem; color: var(--text-secondary); margin-bottom: 10px; }
     .meta {
       display: flex; flex-wrap: wrap; gap: 6px; align-items: center;
       font-size: 0.78rem; color: var(--muted); margin-bottom: 12px;
     }
     .tag {
-      background: #0f172a; border: 1px solid var(--border);
-      padding: 2px 7px; border-radius: 5px; color: #cbd5e1;
+      background: var(--tag-bg); border: 1px solid var(--border);
+      padding: 2px 7px; border-radius: 5px; color: var(--text-secondary);
     }
-    .card-actions { display: flex; flex-wrap: wrap; gap: 8px; padding-top: 10px; border-top: 1px solid #293548; }
+    .card-actions { display: flex; flex-wrap: wrap; gap: 8px; padding-top: 10px; border-top: 1px solid var(--border-subtle); }
 
     /* Website Folder-Like Structure */
     .folder-stack { display: flex; flex-direction: column; gap: 12px; }
@@ -412,7 +545,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
     .folder-header {
       display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center;
       gap: 10px; padding: 13px 16px; cursor: pointer;
-      background: rgba(30, 41, 59, 0.95); user-select: none;
+      background: var(--surface); user-select: none;
       transition: background 0.15s;
     }
     .folder-header:hover { background: var(--surface-hover); }
@@ -435,15 +568,15 @@ HTML_PAGE = r"""<!DOCTYPE html>
     .folder-actions { display: flex; align-items: center; gap: 8px; }
     .folder-items {
       border-top: 1px solid var(--border);
-      background: rgba(15, 23, 42, 0.45);
+      background: var(--sub-surface);
     }
     .folder-row {
       display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center;
       gap: 12px; padding: 12px 16px 12px 42px;
-      border-bottom: 1px solid #1e293b;
+      border-bottom: 1px solid var(--border-subtle);
     }
     .folder-row:last-child { border-bottom: none; }
-    .folder-row:hover { background: rgba(39, 53, 73, 0.45); }
+    .folder-row:hover { background: var(--row-hover); }
     .folder-row-main { flex: 1; min-width: 240px; }
     .folder-row-title {
       display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
@@ -467,7 +600,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
     dialog {
       background: var(--surface); color: var(--text); border: 1px solid var(--border);
       border-radius: 14px; padding: 24px; max-width: 540px; width: 92%;
-      margin: auto; box-shadow: 0 20px 50px rgba(0,0,0,0.6);
+      margin: auto; box-shadow: var(--shadow);
     }
     dialog.wide { max-width: 780px; }
     dialog::backdrop { background: rgba(0, 0, 0, 0.65); }
@@ -485,8 +618,8 @@ HTML_PAGE = r"""<!DOCTYPE html>
     .modal-actions { display: flex; justify-content: flex-end; gap: 10px; margin-top: 18px; }
 
     .import-notice {
-      background: rgba(56, 189, 248, 0.1); border: 1px solid rgba(56, 189, 248, 0.3);
-      color: #bae6fd; padding: 10px 14px; border-radius: 8px; font-size: 0.86rem;
+      background: var(--notice-bg); border: 1px solid var(--notice-border);
+      color: var(--notice-text); padding: 10px 14px; border-radius: 8px; font-size: 0.86rem;
       margin-bottom: 14px;
     }
     .profile-row {
@@ -502,7 +635,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
     }
     .preview-item {
       display: flex; align-items: flex-start; gap: 10px;
-      padding: 9px 12px; border-bottom: 1px solid #1e293b; font-size: 0.86rem;
+      padding: 9px 12px; border-bottom: 1px solid var(--border-subtle); font-size: 0.86rem;
     }
     .preview-item:last-child { border-bottom: none; }
     .preview-item input[type="checkbox"] { margin-top: 4px; width: 16px; height: 16px; cursor: pointer; }
@@ -512,7 +645,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
     .preview-cat { font-size: 0.75rem; color: var(--accent); margin-top: 2px; }
 
     .toast {
-      position: fixed; bottom: 22px; right: 22px; background: var(--green); color: #0f172a;
+      position: fixed; bottom: 22px; right: 22px; background: var(--green); color: var(--on-accent);
       padding: 10px 16px; border-radius: 8px; font-weight: 600; font-size: 0.88rem;
       display: none; box-shadow: 0 8px 24px rgba(0,0,0,0.35); z-index: 999;
     }
@@ -525,10 +658,22 @@ HTML_PAGE = r"""<!DOCTYPE html>
         <h1>TeamBookmarker</h1>
         <p>Shared team directory for web links, Windows folders, files &amp; UNC shares</p>
       </div>
-      <div class="share-bar">
-        <span>Team Link:</span>
-        <code id="shareUrl">Loading...</code>
-        <button class="btn btn-secondary btn-sm" onclick="copyShareUrl()">Copy Link</button>
+      <div class="header-right">
+        <div class="theme-switcher" title="Switch Light, Dark, or Curated Theme">
+          <button type="button" id="quickThemeBtn" class="btn btn-secondary btn-sm" onclick="toggleLightDark()" style="padding:3px 8px;" title="Quick toggle Light / Dark">🌙</button>
+          <select id="themeSelect" class="theme-select" onchange="setTheme(this.value)" aria-label="Color Theme">
+            <option value="dark">Dark (Midnight Slate)</option>
+            <option value="light">Light (Clean Daylight)</option>
+            <option value="nord">Nord Frost</option>
+            <option value="emerald">Emerald Studio</option>
+            <option value="warm">Warm Paper</option>
+          </select>
+        </div>
+        <div class="share-bar">
+          <span>Team Link:</span>
+          <code id="shareUrl">Loading...</code>
+          <button class="btn btn-secondary btn-sm" onclick="copyShareUrl()">Copy Link</button>
+        </div>
       </div>
     </header>
 
@@ -879,7 +1024,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
               ${isPinned ? '<span class="badge badge-pinned">📌 Pinned</span>' : ''}
             </div>
             <div class="folder-row-url">${escapeHtml(b.target)}</div>
-            ${b.description ? `<div style="font-size:0.82rem; color:#cbd5e1; margin-top:3px;">${escapeHtml(b.description)}</div>` : ''}
+            ${b.description ? `<div style="font-size:0.82rem; color:var(--text-secondary); margin-top:3px;">${escapeHtml(b.description)}</div>` : ''}
             <div class="folder-row-meta">
               <span class="tag">${escapeHtml(b.category)}</span>
               ${tagsHtml}
@@ -1237,6 +1382,32 @@ HTML_PAGE = r"""<!DOCTYPE html>
         showToast(data.error || 'Import failed');
       }
     }
+
+    const VALID_THEMES = ['dark', 'light', 'nord', 'emerald', 'warm'];
+    const LIGHT_THEMES = new Set(['light', 'warm']);
+    function setTheme(theme) {
+      if (!VALID_THEMES.includes(theme)) theme = 'dark';
+      document.documentElement.setAttribute('data-theme', theme);
+      localStorage.setItem('tb_theme', theme);
+      const sel = document.getElementById('themeSelect');
+      if (sel) sel.value = theme;
+      const btn = document.getElementById('quickThemeBtn');
+      if (btn) btn.textContent = LIGHT_THEMES.has(theme) ? '☀️' : '🌙';
+    }
+    function toggleLightDark() {
+      const current = document.documentElement.getAttribute('data-theme') || 'dark';
+      setTheme(LIGHT_THEMES.has(current) ? 'dark' : 'light');
+    }
+    (function initTheme() {
+      const saved = localStorage.getItem('tb_theme');
+      if (saved && VALID_THEMES.includes(saved)) {
+        setTheme(saved);
+      } else if (window.matchMedia && window.matchMedia('(prefers-color-scheme: light)').matches) {
+        setTheme('light');
+      } else {
+        setTheme('dark');
+      }
+    })();
 
     setViewMode(viewMode);
     loadServerInfo();
