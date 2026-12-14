@@ -7,8 +7,8 @@ Includes permission-gated import from Google Chrome and Microsoft Edge bookmarks
 and automatic merging of same-website links into a folder-like structure.
 
 Usage:
-    python team_bookmarks-v4.py
-    python team_bookmarks-v4.py --port 8080 --host 0.0.0.0
+    python team_bookmarks-v5.py
+    python team_bookmarks-v5.py --port 8080 --host 0.0.0.0
 """
 
 import argparse
@@ -531,8 +531,9 @@ HTML_PAGE = r"""<!DOCTYPE html>
       </div>
 
       <div class="view-controls">
-        <div class="segmented" title="Auto-merge links from the same website into folders">
+        <div class="segmented" title="Auto-merge bookmarks by website or category into collapsible folders">
           <button class="seg-btn active" id="viewFoldersBtn" onclick="setViewMode('folders')">Website Folders</button>
+          <button class="seg-btn" id="viewCategoryBtn" onclick="setViewMode('category')">Category Folders</button>
           <button class="seg-btn" id="viewGridBtn" onclick="setViewMode('grid')">Cards</button>
         </div>
         <div id="folderExpandControls" style="display:flex; gap:6px;">
@@ -678,11 +679,13 @@ HTML_PAGE = r"""<!DOCTYPE html>
     }
 
     function setViewMode(mode) {
+      if (!['folders', 'category', 'grid'].includes(mode)) mode = 'folders';
       viewMode = mode;
       localStorage.setItem('tb_view_mode', mode);
       document.getElementById('viewFoldersBtn').classList.toggle('active', mode === 'folders');
+      document.getElementById('viewCategoryBtn').classList.toggle('active', mode === 'category');
       document.getElementById('viewGridBtn').classList.toggle('active', mode === 'grid');
-      document.getElementById('folderExpandControls').style.display = mode === 'folders' ? 'flex' : 'none';
+      document.getElementById('folderExpandControls').style.display = (mode === 'folders' || mode === 'category') ? 'flex' : 'none';
       render();
     }
 
@@ -749,6 +752,15 @@ HTML_PAGE = r"""<!DOCTYPE html>
       return { key: 'path:local', label: 'Windows Paths & Files', icon: '📁', kind: 'path' };
     }
 
+    function getCategoryFolderKey(bm) {
+      const rawCat = (bm.category || 'General').trim() || 'General';
+      return { key: `cat:${rawCat.toLowerCase()}`, label: rawCat, icon: '📂', kind: 'category' };
+    }
+
+    function getGroupKey(bm) {
+      return viewMode === 'category' ? getCategoryFolderKey(bm) : getWebsiteFolderKey(bm);
+    }
+
     function copyBookmarkTarget(id) {
       const bm = bookmarks.find(b => b.id === id);
       if (bm) copyText(bm.target, 'Path copied! Paste in File Explorer or Win+R');
@@ -766,7 +778,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
       if (expand) {
         collapsedFolders.clear();
       } else {
-        bookmarks.forEach(b => collapsedFolders.add(getWebsiteFolderKey(b).key));
+        bookmarks.forEach(b => collapsedFolders.add(getGroupKey(b).key));
       }
       saveCollapsedState();
       render();
@@ -775,7 +787,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
     function copyFolderLinks(folderKey, event) {
       event.stopPropagation();
       const targets = bookmarks
-        .filter(b => getWebsiteFolderKey(b).key === folderKey)
+        .filter(b => getGroupKey(b).key === folderKey)
         .map(b => b.target);
       if (targets.length) {
         copyText(targets.join('\n'), `Copied ${targets.length} link(s) from folder!`);
@@ -799,7 +811,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
         return;
       }
 
-      if (viewMode === 'folders') {
+      if (viewMode === 'folders' || viewMode === 'category') {
         renderFolderView(container, filtered);
       } else {
         renderGridView(container, filtered);
@@ -809,7 +821,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
     function renderFolderView(container, filtered) {
       const groupsMap = new Map();
       for (const b of filtered) {
-        const info = getWebsiteFolderKey(b);
+        const info = getGroupKey(b);
         if (!groupsMap.has(info.key)) {
           groupsMap.set(info.key, { ...info, items: [] });
         }
