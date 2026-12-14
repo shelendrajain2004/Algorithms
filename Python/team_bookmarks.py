@@ -7,8 +7,8 @@ Includes permission-gated import from Google Chrome and Microsoft Edge bookmarks
 and automatic merging of same-website links into a folder-like structure.
 
 Usage:
-    python team_bookmarks-v5.py
-    python team_bookmarks-v5.py --port 8080 --host 0.0.0.0
+    python team_bookmarks-v7.py
+    python team_bookmarks-v7.py --port 8080 --host 0.0.0.0
 """
 
 import argparse
@@ -90,10 +90,19 @@ def init_db(db_path: str = DB_PATH) -> None:
                     tags TEXT NOT NULL DEFAULT '',
                     description TEXT NOT NULL DEFAULT '',
                     added_by TEXT NOT NULL DEFAULT 'Team',
+                    pinned INTEGER NOT NULL DEFAULT 0,
                     created_at TEXT NOT NULL
                 )
                 """
             )
+            cols = {
+                row[1]
+                for row in conn.execute("PRAGMA table_info(bookmarks)").fetchall()
+            }
+            if "pinned" not in cols:
+                conn.execute(
+                    "ALTER TABLE bookmarks ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0"
+                )
             conn.commit()
         finally:
             conn.close()
@@ -369,6 +378,14 @@ HTML_PAGE = r"""<!DOCTYPE html>
     .badge-file { background: rgba(167, 139, 250, 0.15); color: var(--purple); }
     .badge-dup { background: rgba(148, 163, 184, 0.2); color: var(--muted); }
     .badge-merged { background: rgba(52, 211, 153, 0.15); color: var(--green); }
+    .badge-pinned { background: rgba(251, 191, 36, 0.18); color: var(--amber); border: 1px solid rgba(251, 191, 36, 0.35); }
+    .btn-pin { background: rgba(251, 191, 36, 0.14); color: var(--amber); border: 1px solid rgba(251, 191, 36, 0.35); }
+    .btn-pin:hover { background: rgba(251, 191, 36, 0.25); }
+    .card-pinned { border-color: rgba(251, 191, 36, 0.45); }
+    .folder-box-pinned { border-color: rgba(251, 191, 36, 0.45); margin-bottom: 14px; }
+    .folder-box-pinned > .folder-header { background: rgba(251, 191, 36, 0.08); }
+    .pinned-grid-section { margin-bottom: 20px; padding-bottom: 18px; border-bottom: 1px solid var(--border); }
+    .pinned-section-title { font-size: 0.92rem; font-weight: 700; color: var(--amber); margin-bottom: 10px; display: flex; align-items: center; gap: 8px; }
     .card h3 { font-size: 1.05rem; font-weight: 600; margin-bottom: 4px; word-break: break-word; }
     .target-path {
       font-family: Consolas, monospace; font-size: 0.8rem; color: var(--muted);
@@ -583,6 +600,10 @@ HTML_PAGE = r"""<!DOCTYPE html>
         <label>Description</label>
         <textarea id="bmDesc" rows="2" placeholder="Optional context for teammates..."></textarea>
       </div>
+      <div class="form-group" style="display:flex; align-items:center; gap:8px;">
+        <input type="checkbox" id="bmPinned" style="width:16px; height:16px; cursor:pointer;" />
+        <label for="bmPinned" style="margin:0; cursor:pointer; color:var(--text);">Pin this bookmark to top</label>
+      </div>
       <div class="modal-actions">
         <button type="button" class="btn btn-secondary" onclick="closeModal()">Cancel</button>
         <button type="submit" class="btn btn-primary">Save</button>
@@ -727,6 +748,17 @@ HTML_PAGE = r"""<!DOCTYPE html>
       else showToast(data.error || 'Could not open path');
     }
 
+    async function togglePin(id) {
+      const res = await fetch(`/api/bookmarks/${id}/pin`, { method: 'POST' });
+      const data = await res.json();
+      if (res.ok) {
+        await loadBookmarks();
+        showToast(data.pinned ? 'Pinned to top' : 'Unpinned');
+      } else {
+        showToast(data.error || 'Could not update pin');
+      }
+    }
+
     function getWebsiteFolderKey(bm) {
       if (bm.type === 'link') {
         try {
@@ -778,6 +810,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
       if (expand) {
         collapsedFolders.clear();
       } else {
+        collapsedFolders.add('special:pinned');
         bookmarks.forEach(b => collapsedFolders.add(getGroupKey(b).key));
       }
       saveCollapsedState();
@@ -786,9 +819,10 @@ HTML_PAGE = r"""<!DOCTYPE html>
 
     function copyFolderLinks(folderKey, event) {
       event.stopPropagation();
-      const targets = bookmarks
-        .filter(b => getGroupKey(b).key === folderKey)
-        .map(b => b.target);
+      const targets = (folderKey === 'special:pinned'
+        ? bookmarks.filter(b => !!b.pinned)
+        : bookmarks.filter(b => getGroupKey(b).key === folderKey)
+      ).map(b => b.target);
       if (targets.length) {
         copyText(targets.join('\n'), `Copied ${targets.length} link(s) from folder!`);
       }
@@ -818,7 +852,81 @@ HTML_PAGE = r"""<!DOCTYPE html>
       }
     }
 
+    function renderFolderRow(b) {
+      const badgeClass = `badge-${b.type}`;
+      const isPinned = !!b.pinned;
+      const tagsHtml = (b.tags || '').split(',').map(t => t.trim()).filter(Boolean)
+        .map(t => `<span class="tag">#${escapeHtml(t)}</span>`).join('');
+
+      const primaryAction = b.type === 'link'
+        ? `<a class="btn btn-primary btn-sm" href="${escapeHtml(b.target)}" target="_blank" rel="noopener noreferrer" style="text-decoration:none;">Open Link</a>`
+        : `<button class="btn btn-primary btn-sm" onclick="copyBookmarkTarget(${b.id})">Copy Path</button>`;
+
+      const hostOpenBtn = (isLocalHost && b.type !== 'link')
+        ? `<button class="btn btn-secondary btn-sm" onclick="openOnHost(${b.id})">Open Local</button>`
+        : '';
+
+      const pinBtn = isPinned
+        ? `<button class="btn btn-pin btn-sm" onclick="togglePin(${b.id})" title="Unpin from top">Unpin</button>`
+        : `<button class="btn btn-secondary btn-sm" onclick="togglePin(${b.id})" title="Pin to top">Pin</button>`;
+
+      return `
+        <div class="folder-row">
+          <div class="folder-row-main">
+            <div class="folder-row-title">
+              <span>${escapeHtml(b.title)}</span>
+              <span class="badge ${badgeClass}">${escapeHtml(b.type)}</span>
+              ${isPinned ? '<span class="badge badge-pinned">📌 Pinned</span>' : ''}
+            </div>
+            <div class="folder-row-url">${escapeHtml(b.target)}</div>
+            ${b.description ? `<div style="font-size:0.82rem; color:#cbd5e1; margin-top:3px;">${escapeHtml(b.description)}</div>` : ''}
+            <div class="folder-row-meta">
+              <span class="tag">${escapeHtml(b.category)}</span>
+              ${tagsHtml}
+              <span>by ${escapeHtml(b.added_by)}</span>
+            </div>
+          </div>
+          <div class="folder-row-actions">
+            ${primaryAction}
+            ${hostOpenBtn}
+            ${pinBtn}
+            <button class="btn btn-secondary btn-sm" onclick="editBookmark(${b.id})">Edit</button>
+            <button class="btn btn-danger btn-sm" onclick="deleteBookmark(${b.id})">Delete</button>
+          </div>
+        </div>
+      `;
+    }
+
+    function renderFolderBox(g, extraClass = '') {
+      const isCollapsed = collapsedFolders.has(g.key);
+      const countLabel = g.items.length === 1 ? '1 item' : `${g.items.length} items`;
+      const mergedBadge = (g.items.length > 1 && g.key !== 'special:pinned')
+        ? `<span class="badge badge-merged">Auto-Merged</span>`
+        : '';
+      const rowsHtml = isCollapsed ? '' : `<div class="folder-items">` + g.items.map(renderFolderRow).join('') + `</div>`;
+
+      return `
+        <div class="folder-box ${extraClass}">
+          <div class="folder-header" role="button" tabindex="0" aria-expanded="${!isCollapsed}" data-folder-key="${escapeHtml(g.key)}" onclick="toggleFolder(this.dataset.folderKey)" onkeydown="if(event.key==='Enter'||event.key===' '){event.preventDefault();toggleFolder(this.dataset.folderKey);}">
+            <div class="folder-title-wrap">
+              <span class="folder-chevron">${isCollapsed ? '▶' : '▼'}</span>
+              <span class="folder-icon">${g.icon}</span>
+              <span class="folder-name">${escapeHtml(g.label)}</span>
+              <span class="folder-count">${countLabel}</span>
+              ${mergedBadge}
+            </div>
+            <div class="folder-actions">
+              <button class="btn btn-secondary btn-sm" data-folder-key="${escapeHtml(g.key)}" onclick="copyFolderLinks(this.dataset.folderKey, event)">Copy All</button>
+              <button class="btn btn-secondary btn-sm" data-folder-key="${escapeHtml(g.key)}" onclick="event.stopPropagation(); toggleFolder(this.dataset.folderKey)">${isCollapsed ? 'Expand' : 'Collapse'}</button>
+            </div>
+          </div>
+          ${rowsHtml}
+        </div>
+      `;
+    }
+
     function renderFolderView(container, filtered) {
+      const pinnedItems = filtered.filter(b => !!b.pinned);
       const groupsMap = new Map();
       for (const b of filtered) {
         const info = getGroupKey(b);
@@ -828,119 +936,86 @@ HTML_PAGE = r"""<!DOCTYPE html>
         groupsMap.get(info.key).items.push(b);
       }
 
-      // Sort folders: multi-item folders first (by count desc), then alphabetically
-      const groups = Array.from(groupsMap.values()).sort((a, b) => {
+      // Sort items inside each group with pinned first, then sort folders
+      const groups = Array.from(groupsMap.values()).map(g => {
+        g.items.sort((a, b) => (b.pinned ? 1 : 0) - (a.pinned ? 1 : 0) || b.id - a.id);
+        return g;
+      }).sort((a, b) => {
         if (b.items.length !== a.items.length) return b.items.length - a.items.length;
         return a.label.localeCompare(b.label);
       });
 
-      container.innerHTML = `<div class="folder-stack">` + groups.map(g => {
-        const isCollapsed = collapsedFolders.has(g.key);
-        const countLabel = g.items.length === 1 ? '1 item' : `${g.items.length} items`;
-        const mergedBadge = g.items.length > 1
-          ? `<span class="badge badge-merged">Auto-Merged</span>`
-          : '';
+      const pinnedBoxHtml = pinnedItems.length
+        ? renderFolderBox({ key: 'special:pinned', label: 'Pinned Bookmarks', icon: '📌', items: pinnedItems }, 'folder-box-pinned')
+        : '';
 
-        const rowsHtml = isCollapsed ? '' : `<div class="folder-items">` + g.items.map(b => {
-          const badgeClass = `badge-${b.type}`;
-          const tagsHtml = (b.tags || '').split(',').map(t => t.trim()).filter(Boolean)
-            .map(t => `<span class="tag">#${escapeHtml(t)}</span>`).join('');
+      container.innerHTML = `<div class="folder-stack">` + pinnedBoxHtml + groups.map(g => renderFolderBox(g)).join('') + `</div>`;
+    }
 
-          const primaryAction = b.type === 'link'
-            ? `<a class="btn btn-primary btn-sm" href="${escapeHtml(b.target)}" target="_blank" rel="noopener noreferrer" style="text-decoration:none;">Open Link</a>`
-            : `<button class="btn btn-primary btn-sm" onclick="copyBookmarkTarget(${b.id})">Copy Path</button>`;
+    function renderGridCard(b) {
+      const badgeClass = `badge-${b.type}`;
+      const isPinned = !!b.pinned;
+      const tagsHtml = (b.tags || '').split(',').map(t => t.trim()).filter(Boolean)
+        .map(t => `<span class="tag">#${escapeHtml(t)}</span>`).join('');
 
-          const hostOpenBtn = (isLocalHost && b.type !== 'link')
-            ? `<button class="btn btn-secondary btn-sm" onclick="openOnHost(${b.id})">Open Local</button>`
-            : '';
+      let primaryAction = '';
+      if (b.type === 'link') {
+        primaryAction = `<a class="btn btn-primary btn-sm" href="${escapeHtml(b.target)}" target="_blank" rel="noopener noreferrer" style="text-decoration:none;">Open Link</a>`;
+      } else {
+        primaryAction = `<button class="btn btn-primary btn-sm" onclick="copyBookmarkTarget(${b.id})">Copy Path</button>`;
+      }
 
-          return `
-            <div class="folder-row">
-              <div class="folder-row-main">
-                <div class="folder-row-title">
-                  <span>${escapeHtml(b.title)}</span>
-                  <span class="badge ${badgeClass}">${escapeHtml(b.type)}</span>
-                </div>
-                <div class="folder-row-url">${escapeHtml(b.target)}</div>
-                ${b.description ? `<div style="font-size:0.82rem; color:#cbd5e1; margin-top:3px;">${escapeHtml(b.description)}</div>` : ''}
-                <div class="folder-row-meta">
-                  <span class="tag">${escapeHtml(b.category)}</span>
-                  ${tagsHtml}
-                  <span>by ${escapeHtml(b.added_by)}</span>
-                </div>
-              </div>
-              <div class="folder-row-actions">
-                ${primaryAction}
-                ${hostOpenBtn}
-                <button class="btn btn-secondary btn-sm" onclick="editBookmark(${b.id})">Edit</button>
-                <button class="btn btn-danger btn-sm" onclick="deleteBookmark(${b.id})">Delete</button>
+      const hostOpenBtn = (isLocalHost && b.type !== 'link')
+        ? `<button class="btn btn-secondary btn-sm" onclick="openOnHost(${b.id})">Open Local</button>`
+        : '';
+
+      const pinBtn = isPinned
+        ? `<button class="btn btn-pin btn-sm" onclick="togglePin(${b.id})" title="Unpin from top">Unpin</button>`
+        : `<button class="btn btn-secondary btn-sm" onclick="togglePin(${b.id})" title="Pin to top">Pin</button>`;
+
+      return `
+        <div class="card ${isPinned ? 'card-pinned' : ''}">
+          <div>
+            <div class="card-top">
+              <h3>${escapeHtml(b.title)}</h3>
+              <div style="display:flex; gap:6px; align-items:center; flex-shrink:0;">
+                ${isPinned ? '<span class="badge badge-pinned">📌 Pinned</span>' : ''}
+                <span class="badge ${badgeClass}">${escapeHtml(b.type)}</span>
               </div>
             </div>
-          `;
-        }).join('') + `</div>`;
-
-        return `
-          <div class="folder-box">
-            <div class="folder-header" role="button" tabindex="0" aria-expanded="${!isCollapsed}" data-folder-key="${escapeHtml(g.key)}" onclick="toggleFolder(this.dataset.folderKey)" onkeydown="if(event.key==='Enter'||event.key===' '){event.preventDefault();toggleFolder(this.dataset.folderKey);}">
-              <div class="folder-title-wrap">
-                <span class="folder-chevron">${isCollapsed ? '▶' : '▼'}</span>
-                <span class="folder-icon">${g.icon}</span>
-                <span class="folder-name">${escapeHtml(g.label)}</span>
-                <span class="folder-count">${countLabel}</span>
-                ${mergedBadge}
-              </div>
-              <div class="folder-actions">
-                <button class="btn btn-secondary btn-sm" data-folder-key="${escapeHtml(g.key)}" onclick="copyFolderLinks(this.dataset.folderKey, event)">Copy All</button>
-                <button class="btn btn-secondary btn-sm" data-folder-key="${escapeHtml(g.key)}" onclick="event.stopPropagation(); toggleFolder(this.dataset.folderKey)">${isCollapsed ? 'Expand' : 'Collapse'}</button>
-              </div>
+            <div class="target-path">${escapeHtml(b.target)}</div>
+            ${b.description ? `<p class="desc">${escapeHtml(b.description)}</p>` : ''}
+            <div class="meta">
+              <span class="tag">${escapeHtml(b.category)}</span>
+              ${tagsHtml}
+              <span>by ${escapeHtml(b.added_by)}</span>
             </div>
-            ${rowsHtml}
           </div>
-        `;
-      }).join('') + `</div>`;
+          <div class="card-actions">
+            ${primaryAction}
+            ${hostOpenBtn}
+            ${pinBtn}
+            <button class="btn btn-secondary btn-sm" onclick="editBookmark(${b.id})">Edit</button>
+            <button class="btn btn-danger btn-sm" onclick="deleteBookmark(${b.id})">Delete</button>
+          </div>
+        </div>
+      `;
     }
 
     function renderGridView(container, filtered) {
-      container.innerHTML = `<div class="grid">` + filtered.map(b => {
-        const badgeClass = `badge-${b.type}`;
-        const tagsHtml = (b.tags || '').split(',').map(t => t.trim()).filter(Boolean)
-          .map(t => `<span class="tag">#${escapeHtml(t)}</span>`).join('');
-
-        let primaryAction = '';
-        if (b.type === 'link') {
-          primaryAction = `<a class="btn btn-primary btn-sm" href="${escapeHtml(b.target)}" target="_blank" rel="noopener noreferrer" style="text-decoration:none;">Open Link</a>`;
-        } else {
-          primaryAction = `<button class="btn btn-primary btn-sm" onclick="copyBookmarkTarget(${b.id})">Copy Path</button>`;
-        }
-
-        const hostOpenBtn = (isLocalHost && b.type !== 'link')
-          ? `<button class="btn btn-secondary btn-sm" onclick="openOnHost(${b.id})">Open Local</button>`
-          : '';
-
-        return `
-          <div class="card">
-            <div>
-              <div class="card-top">
-                <h3>${escapeHtml(b.title)}</h3>
-                <span class="badge ${badgeClass}">${escapeHtml(b.type)}</span>
-              </div>
-              <div class="target-path">${escapeHtml(b.target)}</div>
-              ${b.description ? `<p class="desc">${escapeHtml(b.description)}</p>` : ''}
-              <div class="meta">
-                <span class="tag">${escapeHtml(b.category)}</span>
-                ${tagsHtml}
-                <span>by ${escapeHtml(b.added_by)}</span>
-              </div>
-            </div>
-            <div class="card-actions">
-              ${primaryAction}
-              ${hostOpenBtn}
-              <button class="btn btn-secondary btn-sm" onclick="editBookmark(${b.id})">Edit</button>
-              <button class="btn btn-danger btn-sm" onclick="deleteBookmark(${b.id})">Delete</button>
-            </div>
-          </div>
-        `;
-      }).join('') + `</div>`;
+      const pinned = filtered.filter(b => !!b.pinned);
+      const others = filtered.filter(b => !b.pinned);
+      let html = '';
+      if (pinned.length) {
+        html += `<div class="pinned-grid-section">
+          <div class="pinned-section-title">📌 Pinned on Top (${pinned.length})</div>
+          <div class="grid">` + pinned.map(renderGridCard).join('') + `</div>
+        </div>`;
+      }
+      if (others.length) {
+        html += `<div class="grid">` + others.map(renderGridCard).join('') + `</div>`;
+      }
+      container.innerHTML = html;
     }
 
     function openModal(bm = null) {
@@ -953,6 +1028,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
       document.getElementById('bmTags').value = bm ? bm.tags : '';
       document.getElementById('bmAddedBy').value = bm ? bm.added_by : 'Team';
       document.getElementById('bmDesc').value = bm ? bm.description : '';
+      document.getElementById('bmPinned').checked = bm ? !!bm.pinned : false;
       document.getElementById('bookmarkModal').showModal();
     }
 
@@ -976,6 +1052,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
         tags: document.getElementById('bmTags').value.trim(),
         added_by: document.getElementById('bmAddedBy').value.trim() || 'Team',
         description: document.getElementById('bmDesc').value.trim(),
+        pinned: document.getElementById('bmPinned').checked ? 1 : 0,
       };
       const url = id ? `/api/bookmarks/${id}` : '/api/bookmarks';
       const method = id ? 'PUT' : 'POST';
@@ -1255,7 +1332,7 @@ class BookmarkHandler(BaseHTTPRequestHandler):
                 conn = get_connection(self.db_path)
                 try:
                     rows = conn.execute(
-                        "SELECT * FROM bookmarks ORDER BY id DESC"
+                        "SELECT * FROM bookmarks ORDER BY pinned DESC, id DESC"
                     ).fetchall()
                     self._send_json(HTTPStatus.OK, [dict(r) for r in rows])
                 finally:
@@ -1370,6 +1447,7 @@ class BookmarkHandler(BaseHTTPRequestHandler):
             tags = (data.get("tags") or "").strip()
             description = (data.get("description") or "").strip()
             added_by = (data.get("added_by") or "Team").strip()
+            pinned = 1 if data.get("pinned") else 0
             created_at = datetime.now(timezone.utc).isoformat()
 
             with DB_LOCK:
@@ -1377,16 +1455,39 @@ class BookmarkHandler(BaseHTTPRequestHandler):
                 try:
                     cur = conn.execute(
                         """
-                        INSERT INTO bookmarks (title, target, type, category, tags, description, added_by, created_at)
-                        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                        INSERT INTO bookmarks (title, target, type, category, tags, description, added_by, pinned, created_at)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                         """,
-                        (title, target, btype, category, tags, description, added_by, created_at),
+                        (title, target, btype, category, tags, description, added_by, pinned, created_at),
                     )
                     conn.commit()
                     row = conn.execute(
                         "SELECT * FROM bookmarks WHERE id = ?", (cur.lastrowid,)
                     ).fetchone()
                     self._send_json(HTTPStatus.CREATED, dict(row))
+                finally:
+                    conn.close()
+            return
+
+        m_pin = re.match(r"^/api/bookmarks/(\d+)/pin$", parsed.path)
+        if m_pin:
+            bm_id = int(m_pin.group(1))
+            try:
+                data = self._read_json()
+            except json.JSONDecodeError:
+                data = {}
+            with DB_LOCK:
+                conn = get_connection(self.db_path)
+                try:
+                    row = conn.execute("SELECT pinned FROM bookmarks WHERE id = ?", (bm_id,)).fetchone()
+                    if not row:
+                        self._send_json(HTTPStatus.NOT_FOUND, {"error": "Bookmark not found"})
+                        return
+                    new_pinned = int(bool(data["pinned"])) if "pinned" in data else (0 if row["pinned"] else 1)
+                    conn.execute("UPDATE bookmarks SET pinned = ? WHERE id = ?", (new_pinned, bm_id))
+                    conn.commit()
+                    updated = conn.execute("SELECT * FROM bookmarks WHERE id = ?", (bm_id,)).fetchone()
+                    self._send_json(HTTPStatus.OK, dict(updated))
                 finally:
                     conn.close()
             return
@@ -1445,18 +1546,30 @@ class BookmarkHandler(BaseHTTPRequestHandler):
         tags = (data.get("tags") or "").strip()
         description = (data.get("description") or "").strip()
         added_by = (data.get("added_by") or "Team").strip()
+        pinned_provided = "pinned" in data
+        pinned_val = 1 if data.get("pinned") else 0
 
         with DB_LOCK:
             conn = get_connection(self.db_path)
             try:
-                cur = conn.execute(
-                    """
-                    UPDATE bookmarks
-                    SET title = ?, target = ?, type = ?, category = ?, tags = ?, description = ?, added_by = ?
-                    WHERE id = ?
-                    """,
-                    (title, target, btype, category, tags, description, added_by, bm_id),
-                )
+                if pinned_provided:
+                    cur = conn.execute(
+                        """
+                        UPDATE bookmarks
+                        SET title = ?, target = ?, type = ?, category = ?, tags = ?, description = ?, added_by = ?, pinned = ?
+                        WHERE id = ?
+                        """,
+                        (title, target, btype, category, tags, description, added_by, pinned_val, bm_id),
+                    )
+                else:
+                    cur = conn.execute(
+                        """
+                        UPDATE bookmarks
+                        SET title = ?, target = ?, type = ?, category = ?, tags = ?, description = ?, added_by = ?
+                        WHERE id = ?
+                        """,
+                        (title, target, btype, category, tags, description, added_by, bm_id),
+                    )
                 conn.commit()
                 if cur.rowcount == 0:
                     self._send_json(HTTPStatus.NOT_FOUND, {"error": "Bookmark not found"})
