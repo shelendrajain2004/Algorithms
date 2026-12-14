@@ -1,0 +1,3535 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="artifact-type" content="tool">
+  <meta name="design-style" content="carbon">
+  <title>Daily Time-Block &amp; Reminder Workspace</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:ital,wght@0,100..700;1,100..700&family=IBM+Plex+Mono:ital,wght@0,100;0,200;0,300;0,400;0,500;0,600;0,700;1,100;1,200;1,300;1,400;1,500;1,600;1,700&display=swap" rel="stylesheet">
+  <script src="https://unpkg.com/lucide@1.43.0/dist/umd/lucide.min.js"></script>
+  <style>
+    :root {
+      color-scheme: light;
+
+      /* Page and surfaces (Carbon) */
+      --background: #ffffff;
+      --surface-container-low: #f4f4f4;
+      --surface-container: #f4f4f4;
+      --surface-container-high: #e0e0e0;
+
+      /* Ink */
+      --on-surface: #161616;
+      --on-surface-variant: #525252;
+
+      /* Rules */
+      --outline: #8d8d8d;
+      --outline-variant: #e0e0e0;
+
+      /* Accents */
+      --primary: #0f62fe;
+      --on-primary: #ffffff;
+      --primary-container: #d0e2ff;
+      --on-primary-container: #161616;
+      --secondary: #6f6f6f;
+      --tertiary: #198038;
+      --error: #da1e28;
+      --on-error: #ffffff;
+      --error-container: #fff1f1;
+      --on-error-container: #750e13;
+
+      /* Semantic */
+      --positive: #198038;
+      --positive-container: #defbe6;
+      --on-positive-container: #0e6027;
+      --warning: #8e6a00;
+      --warning-container: #fcf4d6;
+      --on-warning-container: #161616;
+
+      /* Category slot fills & accent bars */
+      --block-deep-work-bg: #edf5ff;
+      --block-deep-work-bar: #0f62fe;
+      --block-meeting-bg: #f6f2ff;
+      --block-meeting-bar: #6929c4;
+      --block-admin-bg: #e5f6ff;
+      --block-admin-bar: #005d5d;
+      --block-personal-bg: #defbe6;
+      --block-personal-bar: #198038;
+      --block-buffer-bg: #f4f4f4;
+      --block-buffer-bar: #6f6f6f;
+
+      /* Data series */
+      --data-1: #0f62fe;
+      --data-2: #6929c4;
+      --data-3: #005d5d;
+      --data-4: #9f1853;
+      --data-context: #8d8d8d;
+
+      /* Focus */
+      --focus: var(--primary);
+
+      /* Fonts */
+      --font-headline: 'IBM Plex Sans', sans-serif;
+      --font-body: 'IBM Plex Sans', sans-serif;
+      --font-label: 'IBM Plex Mono', monospace;
+
+      /* Shape */
+      --rounded: 0.125rem;
+      --rounded-lg: 0.25rem;
+      --rounded-full: 0.75rem;
+
+      /* Style effects */
+      --shadow-1: 0 2px 6px rgb(0 0 0 / 0.1);
+      --shadow-2: 0 4px 12px rgb(0 0 0 / 0.12);
+      --rule: 1px solid var(--outline-variant);
+      --field-rule: 1px solid var(--outline);
+      --indicator: 2px solid var(--primary);
+      --alert-bar: 3px solid var(--primary);
+      --primary-hover: color-mix(in srgb, var(--primary), var(--on-surface) 25%);
+      --error-hover: color-mix(in srgb, var(--error), var(--on-surface) 20%);
+
+      /* Type scale (Focused Tool) */
+      --display-size: clamp(1.75rem, 1.4rem + 1.2vw, 2.25rem);
+      --headline-size: clamp(1.25rem, 1.1rem + 0.5vw, 1.5rem);
+      --subhead-size: clamp(1.0625rem, 1rem + 0.25vw, 1.1875rem);
+      --body-size: clamp(0.9375rem, 0.9rem + 0.15vw, 1rem);
+      --label-size: 0.75rem;
+
+      /* Spacing scale (4pt base) */
+      --space-xs: 0.25rem;
+      --space-sm: 0.5rem;
+      --space-md: 1rem;
+      --space-lg: 1.5rem;
+      --space-xl: 2.5rem;
+      --space-2xl: 4rem;
+      --space-3xl: 6rem;
+
+      /* Motion */
+      --ease-out: cubic-bezier(0.16, 1, 0.3, 1);
+      --ease-in-out: cubic-bezier(0.65, 0, 0.35, 1);
+      --dur-micro: 120ms;
+      --dur-short: 220ms;
+      --dur-long: 420ms;
+    }
+
+    /* Base reset */
+    *, *::before, *::after { box-sizing: border-box; }
+    html, body {
+      overflow-x: clip;
+      margin: 0;
+      padding: 0;
+      background: var(--background);
+      color: var(--on-surface);
+      font-family: var(--font-body);
+      font-size: var(--body-size);
+      line-height: 1.5;
+      -webkit-font-smoothing: antialiased;
+    }
+    header { position: static !important; }
+    button, input, select, textarea { font-family: inherit; }
+
+    .page-grid {
+      display: grid;
+      gap: var(--space-lg);
+      padding: var(--space-lg);
+      max-width: 1320px;
+      margin: 0 auto;
+      overflow: hidden;
+    }
+    .page-grid * { min-width: 0; }
+
+    /* Focus rings */
+    :focus-visible {
+      outline: 2px solid var(--focus);
+      outline-offset: 2px;
+    }
+
+    /* Typography */
+    .label {
+      font-family: var(--font-label);
+      font-size: var(--label-size);
+      font-weight: 500;
+      text-transform: uppercase;
+      letter-spacing: 0.1em;
+      color: var(--on-surface-variant);
+      display: block;
+    }
+    .headline {
+      font-family: var(--font-headline);
+      font-weight: 300;
+      font-size: var(--display-size);
+      letter-spacing: 0;
+      line-height: 1.18;
+      margin: var(--space-xs) 0;
+      color: var(--on-surface);
+    }
+    .headline strong { font-weight: 600; }
+    .section-title {
+      font-family: var(--font-headline);
+      font-weight: 600;
+      font-size: var(--headline-size);
+      line-height: 1.25;
+      margin: 0;
+      color: var(--on-surface);
+    }
+    .subhead {
+      font-family: var(--font-headline);
+      font-weight: 600;
+      font-size: var(--subhead-size);
+      line-height: 1.3;
+      margin: 0;
+      color: var(--on-surface);
+    }
+    .lede {
+      color: var(--on-surface-variant);
+      max-width: 68ch;
+      margin: var(--space-xs) 0 0;
+    }
+    .mono-num {
+      font-family: var(--font-label);
+      font-variant-numeric: tabular-nums;
+    }
+    .helper-text {
+      font-size: var(--label-size);
+      color: var(--on-surface-variant);
+      margin-top: var(--space-xs);
+    }
+
+    /* Header */
+    .workspace-header {
+      border-bottom: var(--rule);
+      padding-bottom: var(--space-md);
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      align-items: flex-end;
+      gap: var(--space-md);
+    }
+    .header-actions {
+      display: flex;
+      flex-wrap: wrap;
+      gap: var(--space-sm);
+      align-items: center;
+    }
+    .world-clock-strip {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(min(150px, 100%), 1fr));
+      gap: var(--space-sm);
+    }
+    .world-clock-card {
+      background: var(--surface-container);
+      border-left: var(--indicator);
+      padding: var(--space-sm) var(--space-md);
+    }
+    .world-clock-heading {
+      display: flex;
+      justify-content: space-between;
+      gap: var(--space-xs);
+      color: var(--on-surface-variant);
+      font-size: var(--label-size);
+    }
+    .world-clock-zone,
+    .world-clock-time {
+      font-family: var(--font-label);
+      font-variant-numeric: tabular-nums;
+    }
+    .world-clock-zone,
+    .world-clock-date {
+      color: var(--on-surface-variant);
+      font-size: var(--label-size);
+    }
+    .world-clock-time {
+      display: block;
+      color: var(--on-surface);
+      font-size: 1.5rem;
+      line-height: 1.2;
+      margin: var(--space-xs) 0;
+    }
+    .time-converter {
+      display: grid;
+      gap: var(--space-md);
+      padding: var(--space-md);
+      background: var(--surface-container);
+      border-left: var(--indicator);
+    }
+    .time-converter-form {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(min(180px, 100%), 1fr));
+      gap: var(--space-md);
+      align-items: end;
+    }
+    .time-converter-form .btn {
+      min-height: 44px;
+    }
+    .conversion-result {
+      min-height: 1.5em;
+      padding: var(--space-sm) var(--space-md);
+      background: var(--background);
+      color: var(--on-surface);
+    }
+    .conversion-result.is-error {
+      color: var(--error);
+    }
+
+    /* Alert Banner Stack (Triggered Reminders) */
+    .alert-stack {
+      display: grid;
+      gap: var(--space-sm);
+    }
+    .alert-stack:empty { display: none; }
+    .alert-banner {
+      background: var(--surface-container);
+      border-left: 3px solid var(--primary);
+      padding: var(--space-md);
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      align-items: center;
+      gap: var(--space-md);
+      box-shadow: var(--shadow-1);
+      animation: bannerSlideIn var(--dur-short) var(--ease-out);
+    }
+    .alert-banner.is-due-now {
+      background: var(--warning-container);
+      border-left-color: var(--warning);
+    }
+    .alert-banner-main {
+      display: flex;
+      align-items: flex-start;
+      gap: var(--space-md);
+      flex: 1 1 280px;
+    }
+    .alert-banner-icon {
+      color: var(--primary);
+      flex-shrink: 0;
+      margin-top: 2px;
+    }
+    .alert-banner.is-due-now .alert-banner-icon {
+      color: var(--warning);
+    }
+    .alert-banner-title {
+      font-weight: 600;
+      color: var(--on-surface);
+      margin: 0;
+    }
+    .alert-banner-meta {
+      font-family: var(--font-label);
+      font-size: var(--label-size);
+      color: var(--on-surface-variant);
+      margin-top: var(--space-xs);
+    }
+    .alert-banner-actions {
+      display: flex;
+      flex-wrap: wrap;
+      gap: var(--space-sm);
+      align-items: center;
+    }
+
+    @keyframes bannerSlideIn {
+      from { opacity: 0; transform: translateY(-6px); }
+      to { opacity: 1; transform: translateY(0); }
+    }
+
+    /* KPI Strip */
+    .kpi-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(min(230px, 100%), 1fr));
+      gap: var(--space-md);
+    }
+    .kpi-tile {
+      background: var(--surface-container);
+      padding: var(--space-md);
+      display: flex;
+      flex-direction: column;
+      justify-content: space-between;
+      gap: var(--space-xs);
+    }
+    .kpi-tile.is-primary-tile {
+      border-bottom: var(--indicator);
+    }
+    .kpi-value {
+      font-family: var(--font-label);
+      font-weight: 300;
+      font-size: 1.875rem;
+      line-height: 1.15;
+      color: var(--on-surface);
+      font-variant-numeric: tabular-nums;
+      margin: var(--space-xs) 0 0;
+    }
+    .kpi-caption {
+      font-size: var(--label-size);
+      color: var(--on-surface-variant);
+      margin-top: var(--space-xs);
+    }
+    .kpi-inline-controls {
+      display: flex;
+      flex-wrap: wrap;
+      gap: var(--space-sm);
+      margin-top: var(--space-xs);
+    }
+
+    /* Buttons (Carbon square corners, 44px touch target) */
+    .btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: flex-start;
+      gap: var(--space-sm);
+      min-height: 44px;
+      padding: var(--space-sm) var(--space-md);
+      border-radius: 0;
+      border: 1px solid transparent;
+      font-size: var(--body-size);
+      font-weight: 400;
+      cursor: pointer;
+      text-decoration: none;
+      transition: background-color var(--dur-micro) var(--ease-out),
+                  color var(--dur-micro) var(--ease-out),
+                  border-color var(--dur-micro) var(--ease-out);
+      white-space: nowrap;
+    }
+    .btn:disabled {
+      opacity: 0.45;
+      cursor: not-allowed;
+    }
+    .btn-primary {
+      background: var(--primary);
+      color: var(--on-primary);
+      padding-right: var(--space-lg);
+    }
+    .btn-primary:hover:not(:disabled) {
+      background: var(--primary-hover);
+    }
+    .btn-secondary {
+      background: var(--background);
+      color: var(--primary);
+      border-color: var(--primary);
+    }
+    .btn-secondary:hover:not(:disabled) {
+      background: var(--primary-container);
+      color: var(--on-primary-container);
+    }
+    .btn-ghost {
+      background: transparent;
+      color: var(--primary);
+    }
+    .btn-ghost:hover:not(:disabled) {
+      background: var(--surface-container-high);
+      color: var(--on-surface);
+    }
+    .btn-danger {
+      background: var(--error);
+      color: var(--on-error);
+    }
+    .btn-danger:hover:not(:disabled) {
+      background: var(--error-hover);
+    }
+    .btn-danger-ghost {
+      background: transparent;
+      color: var(--error);
+    }
+    .btn-danger-ghost:hover:not(:disabled) {
+      background: var(--error-container);
+      color: var(--on-error-container);
+    }
+    .btn-compact {
+      min-height: 44px;
+      padding: var(--space-xs) var(--space-sm);
+      font-size: 0.875rem;
+    }
+    .btn-icon {
+      min-width: 44px;
+      min-height: 44px;
+      padding: var(--space-xs);
+      justify-content: center;
+    }
+    .btn-toggle-active {
+      background: var(--primary-container);
+      color: var(--on-primary-container);
+      border-color: var(--primary);
+      font-weight: 600;
+    }
+
+    /* Inputs & Form Controls */
+    .field-group {
+      display: flex;
+      flex-direction: column;
+      gap: var(--space-xs);
+    }
+    .field-label {
+      font-size: var(--label-size);
+      font-weight: 500;
+      color: var(--on-surface-variant);
+    }
+    .input, .select {
+      height: 44px;
+      width: 100%;
+      background: var(--background);
+      color: var(--on-surface);
+      border: 0;
+      border-bottom: var(--field-rule);
+      border-radius: 0;
+      padding: 0 var(--space-md);
+      font-size: var(--body-size);
+      transition: background-color var(--dur-micro) var(--ease-out);
+    }
+    .layer .input, .layer .select {
+      background: var(--background);
+    }
+    .select {
+      padding-right: var(--space-xl);
+      cursor: pointer;
+    }
+    .input:focus, .select:focus {
+      outline: 2px solid var(--focus);
+      outline-offset: -2px;
+    }
+    .input.has-error {
+      border-bottom-color: var(--error);
+    }
+    .field-error {
+      font-size: var(--label-size);
+      color: var(--error);
+      min-height: 1.1em;
+    }
+    .checkbox-row {
+      display: inline-flex;
+      align-items: center;
+      gap: var(--space-sm);
+      min-height: 44px;
+      cursor: pointer;
+      color: var(--on-surface);
+      font-size: 0.875rem;
+    }
+    .checkbox-input {
+      width: 20px;
+      height: 20px;
+      accent-color: var(--primary);
+      cursor: pointer;
+      margin: 0;
+    }
+
+    /* Tags (only element using --rounded-full) */
+    .tag {
+      display: inline-flex;
+      align-items: center;
+      gap: var(--space-xs);
+      height: 24px;
+      padding: 0 var(--space-sm);
+      border-radius: var(--rounded-full);
+      background: var(--primary-container);
+      color: var(--on-primary-container);
+      font-size: var(--label-size);
+      font-weight: 400;
+      white-space: nowrap;
+    }
+    .tag-neutral {
+      background: var(--surface-container-high);
+      color: var(--on-surface);
+    }
+    .tag-positive {
+      background: var(--positive-container);
+      color: var(--on-positive-container);
+    }
+    .tag-warning {
+      background: var(--warning-container);
+      color: var(--on-warning-container);
+    }
+    .tag-error {
+      background: var(--error-container);
+      color: var(--on-error-container);
+    }
+
+    /* Layers */
+    .layer {
+      background: var(--surface-container);
+      border-radius: 0;
+      padding: var(--space-md);
+    }
+    .layer .layer {
+      background: var(--surface-container-high);
+    }
+
+    /* Main Asymmetric Two-Column Workspace */
+    .workspace-grid {
+      display: grid;
+      grid-template-columns: minmax(340px, 5fr) minmax(0, 7fr);
+      gap: var(--space-lg);
+      align-items: start;
+    }
+    .left-pane, .right-pane {
+      display: flex;
+      flex-direction: column;
+      gap: var(--space-md);
+    }
+
+    /* Tabs */
+    .tab-bar {
+      display: flex;
+      border-bottom: var(--rule);
+      gap: var(--space-md);
+    }
+    .tab-btn {
+      background: transparent;
+      border: 0;
+      border-bottom: 2px solid transparent;
+      min-height: 44px;
+      padding: var(--space-sm) var(--space-xs);
+      font-size: var(--body-size);
+      font-weight: 400;
+      color: var(--on-surface-variant);
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      gap: var(--space-sm);
+      margin-bottom: -1px;
+      transition: color var(--dur-micro) var(--ease-out),
+                  border-color var(--dur-micro) var(--ease-out);
+    }
+    .tab-btn:hover { color: var(--on-surface); }
+    .tab-btn.is-active {
+      color: var(--on-surface);
+      font-weight: 600;
+      border-bottom: var(--indicator);
+    }
+
+    /* Form Row Alignment */
+    .form-grid {
+      display: grid;
+      gap: var(--space-md);
+      container-type: inline-size;
+    }
+    .form-row-2 {
+      display: grid;
+      grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+      gap: var(--space-sm);
+      align-items: end;
+    }
+    .form-row-3 {
+      display: grid;
+      grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) auto;
+      gap: var(--space-sm);
+      align-items: end;
+    }
+    @container (max-width: 420px) {
+      .form-row-2, .form-row-3 {
+        grid-template-columns: 1fr;
+      }
+    }
+
+    /* Reminder Settings Strip */
+    .settings-panel {
+      background: var(--surface-container);
+      border-left: var(--indicator);
+      padding: var(--space-md);
+      display: grid;
+      gap: var(--space-md);
+    }
+    .settings-header {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: var(--space-sm);
+      flex-wrap: wrap;
+    }
+    .settings-body {
+      display: grid;
+      gap: var(--space-md);
+      border-top: var(--rule);
+      padding-top: var(--space-md);
+    }
+    .settings-body.is-collapsed { display: none; }
+    .range-wrap {
+      display: flex;
+      align-items: center;
+      gap: var(--space-sm);
+      min-height: 44px;
+    }
+    .range-slider {
+      flex: 1;
+      accent-color: var(--primary);
+      cursor: pointer;
+    }
+
+    /* Filter Chips Row */
+    .filter-bar {
+      display: flex;
+      flex-wrap: wrap;
+      gap: var(--space-sm);
+      align-items: center;
+      justify-content: space-between;
+    }
+    .filter-pills {
+      display: flex;
+      flex-wrap: wrap;
+      gap: var(--space-xs);
+    }
+    .filter-btn {
+      background: var(--surface-container);
+      border: 0;
+      border-bottom: 2px solid transparent;
+      min-height: 44px;
+      padding: var(--space-xs) var(--space-sm);
+      font-family: var(--font-label);
+      font-size: var(--label-size);
+      text-transform: uppercase;
+      letter-spacing: 0.06em;
+      color: var(--on-surface-variant);
+      cursor: pointer;
+    }
+    .filter-btn:hover { background: var(--surface-container-high); color: var(--on-surface); }
+    .filter-btn.is-active {
+      background: var(--primary-container);
+      color: var(--on-primary-container);
+      border-bottom: var(--indicator);
+      font-weight: 600;
+    }
+
+    /* Todo List */
+    .todo-list {
+      display: grid;
+      gap: 0;
+      border-top: var(--rule);
+    }
+    .todo-card {
+      background: var(--background);
+      border-bottom: var(--rule);
+      padding: var(--space-md);
+      display: grid;
+      gap: var(--space-sm);
+      transition: background-color var(--dur-micro) var(--ease-out);
+    }
+    .todo-card:hover { background: var(--surface-container-low); }
+    .todo-card.is-done .todo-title {
+      text-decoration: line-through;
+      color: var(--on-surface-variant);
+    }
+    .todo-card.is-picking {
+      background: var(--primary-container);
+      border-left: 3px solid var(--primary);
+    }
+    .todo-card-top {
+      display: flex;
+      align-items: flex-start;
+      gap: var(--space-sm);
+    }
+    .todo-main {
+      flex: 1;
+      display: grid;
+      gap: var(--space-xs);
+    }
+    .todo-title {
+      font-weight: 500;
+      color: var(--on-surface);
+      word-break: break-word;
+    }
+    .todo-meta {
+      display: flex;
+      flex-wrap: wrap;
+      gap: var(--space-xs);
+      align-items: center;
+    }
+    .todo-actions {
+      display: flex;
+      flex-wrap: wrap;
+      gap: var(--space-sm);
+      align-items: center;
+      padding-left: calc(20px + var(--space-sm));
+    }
+    .inline-editor {
+      background: var(--surface-container);
+      padding: var(--space-md);
+      margin-top: var(--space-xs);
+      border-left: var(--indicator);
+      display: grid;
+      gap: var(--space-sm);
+    }
+
+    /* Empty State */
+    .empty-state {
+      background: var(--surface-container);
+      padding: var(--space-xl) var(--space-lg);
+      display: grid;
+      gap: var(--space-sm);
+      border-left: var(--indicator);
+    }
+
+    /* Calendar Toolbar & 30-Minute Separated Grid */
+    .calendar-toolbar {
+      background: var(--surface-container);
+      padding: var(--space-md);
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      align-items: flex-end;
+      gap: var(--space-md);
+    }
+    .date-nav {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: flex-end;
+      gap: var(--space-sm);
+    }
+    .date-input-wrap {
+      width: 170px;
+    }
+    .calendar-legend {
+      display: flex;
+      flex-wrap: wrap;
+      gap: var(--space-md);
+      align-items: center;
+      padding: var(--space-xs) 0;
+      border-bottom: var(--rule);
+    }
+    .legend-item {
+      display: inline-flex;
+      align-items: center;
+      gap: var(--space-xs);
+      font-family: var(--font-label);
+      font-size: var(--label-size);
+      color: var(--on-surface-variant);
+    }
+    .legend-swatch {
+      width: 10px;
+      height: 10px;
+      display: inline-block;
+    }
+    .swatch-todo { background: var(--primary); }
+    .swatch-block { background: var(--data-2); }
+    .swatch-personal { background: var(--tertiary); }
+    .swatch-now { background: var(--error); }
+
+    .placement-banner {
+      background: var(--primary-container);
+      color: var(--on-primary-container);
+      border-left: 3px solid var(--primary);
+      padding: var(--space-sm) var(--space-md);
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      align-items: center;
+      gap: var(--space-sm);
+    }
+
+    /* 30-Minute Separated Calendar Slots */
+    .slots-container {
+      border-top: var(--rule);
+      border-bottom: var(--rule);
+      background: var(--background);
+    }
+    .slot-row {
+      display: grid;
+      grid-template-columns: 118px minmax(0, 1fr);
+      border-bottom: var(--rule);
+      min-height: 54px;
+      transition: background-color var(--dur-micro) var(--ease-out);
+    }
+    .slot-row:last-child { border-bottom: 0; }
+    .slot-row.is-hour-start {
+      border-top: 1px solid var(--outline);
+    }
+    .slot-row:first-child.is-hour-start { border-top: 0; }
+
+    .slot-time-col {
+      padding: var(--space-sm) var(--space-sm);
+      border-right: var(--rule);
+      background: var(--surface-container-low);
+      display: flex;
+      flex-direction: column;
+      justify-content: center;
+      gap: 2px;
+    }
+    .slot-time-label {
+      font-family: var(--font-label);
+      font-size: var(--label-size);
+      color: var(--on-surface);
+      font-variant-numeric: tabular-nums;
+      white-space: nowrap;
+    }
+    .slot-row.is-half-hour .slot-time-label {
+      color: var(--on-surface-variant);
+    }
+    .slot-now-badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      font-family: var(--font-label);
+      font-size: 0.6875rem;
+      font-weight: 600;
+      color: var(--error);
+      text-transform: uppercase;
+      letter-spacing: 0.08em;
+    }
+    .slot-row.is-now-slot .slot-time-col {
+      border-left: 3px solid var(--error);
+      background: var(--error-container);
+    }
+
+    .slot-content-col {
+      padding: var(--space-xs) var(--space-md);
+      display: flex;
+      flex-direction: column;
+      justify-content: center;
+      gap: var(--space-xs);
+    }
+    .slot-row.is-open:hover .slot-content-col {
+      background: var(--surface-container-low);
+    }
+    .slot-row.is-drop-target .slot-content-col {
+      background: var(--primary-container);
+      outline: 2px dashed var(--primary);
+      outline-offset: -2px;
+    }
+    .slot-row.is-range-anchor .slot-content-col {
+      background: var(--primary-container);
+      border-left: 3px solid var(--primary);
+    }
+
+    /* Occupied Slot Variants */
+    .slot-row.is-todo-slot .slot-content-col {
+      background: var(--block-deep-work-bg);
+      border-left: 3px solid var(--primary);
+    }
+    .slot-row.is-todo-done .slot-content-col {
+      background: var(--positive-container);
+      border-left: 3px solid var(--positive);
+    }
+    .slot-row.is-block-deep-work .slot-content-col {
+      background: var(--block-deep-work-bg);
+      border-left: 3px solid var(--block-deep-work-bar);
+    }
+    .slot-row.is-block-meeting .slot-content-col {
+      background: var(--block-meeting-bg);
+      border-left: 3px solid var(--block-meeting-bar);
+    }
+    .slot-row.is-block-admin .slot-content-col {
+      background: var(--block-admin-bg);
+      border-left: 3px solid var(--block-admin-bar);
+    }
+    .slot-row.is-block-personal .slot-content-col {
+      background: var(--block-personal-bg);
+      border-left: 3px solid var(--block-personal-bar);
+    }
+    .slot-row.is-block-buffer .slot-content-col {
+      background: var(--block-buffer-bg);
+      border-left: 3px solid var(--block-buffer-bar);
+    }
+
+    .slot-row-header {
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      align-items: center;
+      gap: var(--space-sm);
+    }
+    .slot-title-group {
+      display: flex;
+      align-items: center;
+      gap: var(--space-sm);
+      flex: 1 1 200px;
+    }
+    .slot-title {
+      font-weight: 500;
+      color: var(--on-surface);
+    }
+    .slot-row.is-todo-done .slot-title {
+      text-decoration: line-through;
+      color: var(--on-surface-variant);
+    }
+    .slot-open-label {
+      font-family: var(--font-label);
+      font-size: var(--label-size);
+      color: var(--on-surface-variant);
+    }
+    .slot-actions {
+      display: flex;
+      flex-wrap: wrap;
+      gap: var(--space-xs);
+      align-items: center;
+    }
+
+    /* Reminders Queue List */
+    .queue-list {
+      display: grid;
+      gap: var(--space-sm);
+    }
+    .queue-card {
+      background: var(--surface-container);
+      padding: var(--space-md);
+      border-left: 3px solid var(--primary);
+      display: grid;
+      gap: var(--space-xs);
+    }
+    .queue-card.is-fired { border-left-color: var(--positive); }
+    .queue-card.is-snoozed { border-left-color: var(--warning); }
+    .queue-card.is-disabled { border-left-color: var(--outline); opacity: 0.75; }
+    .queue-card-top {
+      display: flex;
+      justify-content: space-between;
+      align-items: flex-start;
+      gap: var(--space-sm);
+      flex-wrap: wrap;
+    }
+
+    /* Inline Status Toast */
+    .status-bar {
+      font-family: var(--font-label);
+      font-size: var(--label-size);
+      color: var(--on-surface-variant);
+      padding: var(--space-xs) 0;
+      min-height: 1.5em;
+    }
+    .status-bar.is-success { color: var(--positive); }
+    .status-bar.is-error { color: var(--error); }
+
+    /* Responsive Breakpoints */
+    @media (max-width: 980px) {
+      .workspace-grid {
+        grid-template-columns: 1fr;
+      }
+    }
+    @media (max-width: 640px) {
+      .page-grid {
+        padding: var(--space-sm);
+        gap: var(--space-md);
+      }
+      .slot-row {
+        grid-template-columns: 96px minmax(0, 1fr);
+      }
+      .slot-content-col {
+        padding: var(--space-xs) var(--space-sm);
+      }
+      .date-input-wrap {
+        width: 100%;
+      }
+    }
+
+    @media (prefers-reduced-motion: reduce) {
+      *, *::before, *::after {
+        animation-duration: 0.01ms !important;
+        transition-duration: 0.01ms !important;
+        scroll-behavior: auto !important;
+      }
+    }
+  </style>
+</head>
+<body>
+  <div class="page-grid">
+    <!-- Header -->
+    <header class="workspace-header">
+      <div>
+        <span class="label">30-Minute Time Blocker · Todo &amp; Reminder Console</span>
+        <h1 class="headline">Daily <strong>Time-Block &amp; Reminder</strong> Workspace</h1>
+        <p class="lede">Organize tasks, reserve 30-minute calendar slots, and configure lead-time alerts with on-screen banners, optional browser notifications, and synthesized chimes.</p>
+      </div>
+      <div class="header-actions">
+        <button type="button" class="btn btn-secondary btn-compact" onclick="triggerTestReminder()">
+          <i data-lucide="bell-ring" aria-hidden="true"></i>
+          Test Alert &amp; Chime
+        </button>
+        <button type="button" class="btn btn-ghost btn-compact" onclick="exportScheduleCsv()">
+          <i data-lucide="download" aria-hidden="true"></i>
+          Export CSV
+        </button>
+      </div>
+    </header>
+
+    <section class="world-clock-strip" aria-label="Major world time zones" aria-live="off">
+      <div class="world-clock-card">
+        <div class="world-clock-heading"><span>New York</span><span id="world-clock-zone-new-york" class="world-clock-zone"></span></div>
+        <time id="world-clock-time-new-york" class="world-clock-time">--:--</time>
+        <div id="world-clock-date-new-york" class="world-clock-date"></div>
+      </div>
+      <div class="world-clock-card">
+        <div class="world-clock-heading"><span>London</span><span id="world-clock-zone-london" class="world-clock-zone"></span></div>
+        <time id="world-clock-time-london" class="world-clock-time">--:--</time>
+        <div id="world-clock-date-london" class="world-clock-date"></div>
+      </div>
+      <div class="world-clock-card">
+        <div class="world-clock-heading"><span>Tokyo</span><span id="world-clock-zone-tokyo" class="world-clock-zone"></span></div>
+        <time id="world-clock-time-tokyo" class="world-clock-time">--:--</time>
+        <div id="world-clock-date-tokyo" class="world-clock-date"></div>
+      </div>
+    </section>
+
+    <section class="time-converter" aria-labelledby="time-converter-title">
+      <div>
+        <h2 id="time-converter-title" class="section-title">Time Zone Converter</h2>
+        <p class="helper-text">Choose the source date, time, and time zone, then convert it to another zone.</p>
+      </div>
+      <form id="time-converter-form" class="time-converter-form" onsubmit="convertTimeZone(event)">
+        <div class="field-group">
+          <label class="field-label" for="converter-date">Source date</label>
+          <input id="converter-date" class="input" type="date" required>
+        </div>
+        <div class="field-group">
+          <label class="field-label" for="converter-time">Source time</label>
+          <input id="converter-time" class="input" type="time" required>
+        </div>
+        <div class="field-group">
+          <label class="field-label" for="converter-source-zone">Source time zone</label>
+          <select id="converter-source-zone" class="select" required>
+            <option value="America/New_York">New York</option>
+            <option value="Europe/London">London</option>
+            <option value="UTC">UTC</option>
+            <option value="Europe/Paris">Paris</option>
+            <option value="Asia/Kolkata">India (Kolkata)</option>
+            <option value="Asia/Singapore">Singapore</option>
+            <option value="Asia/Tokyo">Tokyo</option>
+          </select>
+        </div>
+        <div class="field-group">
+          <label class="field-label" for="converter-target-zone">Target time zone</label>
+          <select id="converter-target-zone" class="select" required>
+            <option value="America/New_York">New York</option>
+            <option value="Europe/London" selected>London</option>
+            <option value="UTC">UTC</option>
+            <option value="Europe/Paris">Paris</option>
+            <option value="Asia/Kolkata">India (Kolkata)</option>
+            <option value="Asia/Singapore">Singapore</option>
+            <option value="Asia/Tokyo">Tokyo</option>
+          </select>
+        </div>
+        <button type="submit" class="btn btn-primary">Convert time</button>
+      </form>
+      <div id="conversion-result" class="conversion-result" role="status" aria-live="polite">
+        Enter a time to see its equivalent in the target time zone.
+      </div>
+    </section>
+
+    <!-- Live On-Screen Reminder Alert Stack -->
+    <section id="alert-stack" class="alert-stack" aria-live="assertive" aria-label="Active reminder alerts"></section>
+
+    <!-- KPI Summary Strip -->
+    <section class="kpi-grid" aria-label="Daily overview">
+      <div class="kpi-tile is-primary-tile">
+        <span class="label">Live Clock · Local</span>
+        <div id="kpi-clock" class="kpi-value">--:--:--</div>
+        <div id="kpi-clock-caption" class="kpi-caption">Checking reminder schedule…</div>
+      </div>
+
+      <div class="kpi-tile">
+        <span class="label">Tasks Completed</span>
+        <div id="kpi-tasks" class="kpi-value">0 / 0</div>
+        <div id="kpi-tasks-caption" class="kpi-caption">No tasks added yet</div>
+      </div>
+
+      <div class="kpi-tile">
+        <span class="label">Blocked Time Today</span>
+        <div id="kpi-blocked" class="kpi-value">0.0 hrs</div>
+        <div id="kpi-blocked-caption" class="kpi-caption">0 of 48 slots reserved</div>
+      </div>
+
+      <div class="kpi-tile">
+        <span class="label">Reminder Channels</span>
+        <div id="kpi-reminders" class="kpi-value">0 armed</div>
+        <div class="kpi-inline-controls">
+          <button type="button" id="btn-quick-sound" class="btn btn-secondary btn-compact" onclick="toggleSoundQuick()">
+            <i data-lucide="volume-2" aria-hidden="true"></i>
+            <span id="label-quick-sound">Sound: On</span>
+          </button>
+          <button type="button" id="btn-quick-notify" class="btn btn-ghost btn-compact" onclick="toggleBrowserNotifications()">
+            <i data-lucide="bell" aria-hidden="true"></i>
+            <span id="label-quick-notify">Browser: Off</span>
+          </button>
+        </div>
+      </div>
+    </section>
+
+    <!-- Main Asymmetric Workspace -->
+    <main class="workspace-grid">
+      <!-- Left Column: Todos & Reminder Console -->
+      <section class="left-pane" aria-label="Todos and reminder settings">
+        <!-- Global Reminder Preferences -->
+        <div class="settings-panel">
+          <div class="settings-header">
+            <div>
+              <span class="label">Reminder Engine</span>
+              <h2 class="subhead">Alerts, Lead Times &amp; Audio Chime</h2>
+            </div>
+            <button type="button" id="btn-toggle-settings" class="btn btn-ghost btn-compact" onclick="toggleSettingsPanel()">
+              Configure
+            </button>
+          </div>
+          <div id="settings-status-line" class="helper-text"></div>
+
+          <div id="settings-body" class="settings-body is-collapsed">
+            <div class="form-row-2">
+              <div class="field-group">
+                <label class="field-label" for="setting-default-lead">Default lead time</label>
+                <select id="setting-default-lead" class="select" onchange="updateReminderSetting('defaultLeadMinutes', Number(this.value))">
+                  <option value="0">At start (0 min)</option>
+                  <option value="5">5 min before</option>
+                  <option value="10">10 min before</option>
+                  <option value="15">15 min before</option>
+                  <option value="30">30 min before</option>
+                  <option value="60">60 min before</option>
+                </select>
+              </div>
+              <div class="field-group">
+                <label class="field-label" for="setting-tone">Chime tone</label>
+                <select id="setting-tone" class="select" onchange="updateReminderSetting('tone', this.value)">
+                  <option value="dual-chime">Dual Chime (D5–A5)</option>
+                  <option value="soft-bell">Soft Bell (C5)</option>
+                  <option value="crisp-pulse">Crisp Pulse (Telemetry)</option>
+                  <option value="gentle-triad">Gentle Triad (C–E–G)</option>
+                </select>
+              </div>
+            </div>
+
+            <div class="form-row-2">
+              <div class="field-group">
+                <label class="field-label" for="setting-volume">Chime volume (<span id="volume-pct">65</span>%)</label>
+                <div class="range-wrap">
+                  <input type="range" id="setting-volume" class="range-slider" min="0" max="100" step="5" value="65" oninput="updateVolumeFromSlider(this.value)">
+                  <button type="button" class="btn btn-secondary btn-compact" onclick="playChime()">Preview</button>
+                </div>
+              </div>
+              <div class="field-group">
+                <span class="field-label">Browser desktop notifications</span>
+                <button type="button" id="btn-enable-browser-notify" class="btn btn-secondary btn-compact" onclick="toggleBrowserNotifications()">
+                  Request Permission
+                </button>
+              </div>
+            </div>
+            <div id="notify-permission-note" class="helper-text"></div>
+          </div>
+        </div>
+
+        <!-- Left Navigation Tabs -->
+        <div class="tab-bar" role="tablist" aria-label="Workspace views">
+          <button type="button" id="tab-todos" class="tab-btn is-active" role="tab" aria-selected="true" onclick="switchLeftTab('todos')">
+            Todos &amp; Backlog <span id="badge-todos" class="tag tag-neutral mono-num">0</span>
+          </button>
+          <button type="button" id="tab-reminders" class="tab-btn" role="tab" aria-selected="false" onclick="switchLeftTab('reminders')">
+            Reminders Queue <span id="badge-reminders" class="tag tag-neutral mono-num">0</span>
+          </button>
+        </div>
+
+        <!-- Tab View 1: Todos -->
+        <div id="view-todos">
+          <!-- Add Todo Form -->
+          <form class="layer form-grid" onsubmit="handleCreateTodo(event)">
+            <div class="field-group">
+              <label class="field-label" for="new-todo-title">New todo title</label>
+              <input id="new-todo-title" class="input" type="text" placeholder="e.g., Review architecture RFC" maxlength="120" oninput="clearTodoFormError()">
+              <div id="new-todo-error" class="field-error"></div>
+            </div>
+
+            <div class="form-row-2">
+              <div class="field-group">
+                <label class="field-label" for="new-todo-priority">Priority</label>
+                <select id="new-todo-priority" class="select">
+                  <option value="normal">Normal</option>
+                  <option value="high">High Priority</option>
+                  <option value="low">Low</option>
+                </select>
+              </div>
+              <div class="field-group">
+                <label class="field-label" for="new-todo-duration">Time block length</label>
+                <select id="new-todo-duration" class="select">
+                  <option value="1">30 min (1 slot)</option>
+                  <option value="2">60 min (2 slots)</option>
+                  <option value="3">90 min (3 slots)</option>
+                  <option value="4">120 min (4 slots)</option>
+                </select>
+              </div>
+            </div>
+
+            <div class="form-row-2">
+              <div class="field-group">
+                <label class="field-label" for="new-todo-slot">Assign to 30-min slot (optional)</label>
+                <select id="new-todo-slot" class="select" onchange="onNewTodoSlotChange()">
+                  <option value="">Leave unscheduled</option>
+                </select>
+              </div>
+              <div class="field-group">
+                <label class="field-label" for="new-todo-category">Category</label>
+                <select id="new-todo-category" class="select">
+                  <option value="deep-work">Deep Work</option>
+                  <option value="meeting">Meeting</option>
+                  <option value="admin">Admin</option>
+                  <option value="personal">Personal</option>
+                </select>
+              </div>
+            </div>
+
+            <div class="form-row-3">
+              <label class="checkbox-row">
+                <input type="checkbox" id="new-todo-remind" class="checkbox-input" checked onchange="toggleNewTodoReminderInputs()">
+                <span>Set reminder</span>
+              </label>
+              <div class="field-group" id="new-todo-lead-wrap">
+                <label class="field-label" for="new-todo-lead">Lead time</label>
+                <select id="new-todo-lead" class="select">
+                  <option value="0">At time (0m)</option>
+                  <option value="5">5 min before</option>
+                  <option value="10" selected>10 min before</option>
+                  <option value="15">15 min before</option>
+                  <option value="30">30 min before</option>
+                  <option value="60">60 min before</option>
+                </select>
+              </div>
+              <div class="field-group" id="new-todo-custom-time-wrap">
+                <label class="field-label" for="new-todo-custom-time">Unscheduled time</label>
+                <input id="new-todo-custom-time" class="input" type="time">
+              </div>
+            </div>
+
+            <div style="display: flex; flex-wrap: wrap; gap: var(--space-sm); align-items: center; justify-content: space-between;">
+              <button type="submit" class="btn btn-primary">
+                <i data-lucide="plus" aria-hidden="true"></i>
+                Add Todo
+              </button>
+              <button type="button" class="btn btn-ghost btn-compact" onclick="loadSampleDay()">
+                Load sample day
+              </button>
+            </div>
+          </form>
+
+          <!-- Filter & Search -->
+          <div class="filter-bar" style="margin-top: var(--space-md);">
+            <div class="filter-pills" role="group" aria-label="Filter todos">
+              <button type="button" id="filter-all" class="filter-btn is-active" onclick="setTodoFilter('all')">All</button>
+              <button type="button" id="filter-active" class="filter-btn" onclick="setTodoFilter('active')">Active</button>
+              <button type="button" id="filter-scheduled" class="filter-btn" onclick="setTodoFilter('scheduled')">Scheduled</button>
+              <button type="button" id="filter-unscheduled" class="filter-btn" onclick="setTodoFilter('unscheduled')">Unscheduled</button>
+              <button type="button" id="filter-done" class="filter-btn" onclick="setTodoFilter('done')">Done</button>
+            </div>
+          </div>
+
+          <div class="field-group" style="margin-top: var(--space-sm);">
+            <label class="field-label" for="todo-search">Search todos</label>
+            <input id="todo-search" class="input" type="search" placeholder="Filter by title or category…" oninput="setSearchQuery(this.value)">
+          </div>
+
+          <!-- Todo Items Container -->
+          <div id="todo-list-container" style="margin-top: var(--space-md);"></div>
+
+          <!-- Workspace Maintenance -->
+          <div style="display: flex; flex-wrap: wrap; gap: var(--space-sm); margin-top: var(--space-md); padding-top: var(--space-md); border-top: var(--rule);">
+            <button type="button" id="btn-clear-done" class="btn btn-ghost btn-compact" onclick="clearCompletedTodos(this)">
+              Clear completed
+            </button>
+            <button type="button" id="btn-reset-all" class="btn btn-danger-ghost btn-compact" onclick="resetWorkspace(this)">
+              Reset workspace
+            </button>
+          </div>
+        </div>
+
+        <!-- Tab View 2: Reminders Queue -->
+        <div id="view-reminders" style="display: none;">
+          <div class="layer" style="margin-bottom: var(--space-md);">
+            <span class="label">Schedule Monitor</span>
+            <p class="helper-text" style="margin-top: var(--space-xs);">
+              Every reminder attached to a todo or 30-minute time block for <span id="queue-date-label" class="mono-num"></span>. Adjustments take effect immediately.
+            </p>
+          </div>
+          <div id="reminders-queue-container" class="queue-list"></div>
+        </div>
+
+        <div id="workspace-status" class="status-bar" aria-live="polite"></div>
+      </section>
+
+      <!-- Right Column: 30-Minute Separated Calendar -->
+      <section class="right-pane" aria-label="30-minute separated calendar">
+        <div class="calendar-toolbar">
+          <div class="date-nav">
+            <button type="button" class="btn btn-secondary btn-icon" aria-label="Previous day" onclick="shiftSelectedDate(-1)">
+              <i data-lucide="chevron-left" aria-hidden="true"></i>
+            </button>
+            <div class="field-group date-input-wrap">
+              <label class="field-label" for="calendar-date-picker">Calendar date</label>
+              <input id="calendar-date-picker" class="input" type="date" onchange="setSelectedDate(this.value)">
+            </div>
+            <button type="button" class="btn btn-secondary btn-compact" onclick="jumpToToday()">Today</button>
+            <button type="button" class="btn btn-secondary btn-icon" aria-label="Next day" onclick="shiftSelectedDate(1)">
+              <i data-lucide="chevron-right" aria-hidden="true"></i>
+            </button>
+          </div>
+
+          <div style="display: flex; flex-wrap: wrap; gap: var(--space-sm); align-items: flex-end;">
+            <div class="field-group" style="min-width: 170px;">
+              <label class="field-label" for="calendar-range-select">Visible window</label>
+              <select id="calendar-range-select" class="select" onchange="setCalendarRange(this.value)">
+                <option value="workday">Day Focus (06:00–22:00)</option>
+                <option value="full">Full 24 Hours (00:00–23:30)</option>
+              </select>
+            </div>
+          </div>
+        </div>
+
+        <div style="display: flex; flex-wrap: wrap; justify-content: space-between; align-items: baseline; gap: var(--space-sm);">
+          <h2 id="calendar-day-heading" class="section-title">Calendar</h2>
+          <span class="helper-text">Click a slot to block time, drag a todo onto a slot, or Shift+Click two open slots to block a range.</span>
+        </div>
+
+        <div class="calendar-legend" aria-label="Slot color key">
+          <span class="legend-item"><span class="legend-swatch swatch-todo"></span> Scheduled Todo</span>
+          <span class="legend-item"><span class="legend-swatch swatch-block"></span> Meeting / Blocked</span>
+          <span class="legend-item"><span class="legend-swatch swatch-personal"></span> Personal / Completed</span>
+          <span class="legend-item"><span class="legend-swatch swatch-now"></span> Current 30m Slot</span>
+        </div>
+
+        <!-- Active Todo Placement Prompt -->
+        <div id="placement-banner" class="placement-banner" style="display: none;">
+          <div>
+            <strong id="placement-banner-text">Select a 30-minute slot on the calendar</strong>
+            <div class="helper-text" style="color: var(--on-primary-container);">Choose any open slot below to place this task.</div>
+          </div>
+          <button type="button" class="btn btn-secondary btn-compact" onclick="cancelTodoPlacement()">Cancel</button>
+        </div>
+
+        <!-- Range Selection Prompt -->
+        <div id="range-banner" class="placement-banner" style="display: none;">
+          <div>
+            <strong id="range-banner-text">Range anchor selected</strong>
+            <div class="helper-text" style="color: var(--on-primary-container);">Hold Shift and click another slot to block the span, or click Cancel.</div>
+          </div>
+          <button type="button" class="btn btn-secondary btn-compact" onclick="clearRangeAnchor()">Cancel</button>
+        </div>
+
+        <!-- 30-Minute Slots Container -->
+        <div id="calendar-slots-container" class="slots-container"></div>
+      </section>
+    </main>
+  </div>
+
+  <api-shim></api-shim>
+  <script>
+    // =========================================================================
+    // Application State & Constants
+    // =========================================================================
+    var CATEGORIES = {
+      'deep-work': { label: `Deep Work` },
+      'meeting': { label: `Meeting` },
+      'admin': { label: `Admin` },
+      'personal': { label: `Personal` },
+      'buffer': { label: `Buffer` }
+    };
+
+    var LEAD_OPTIONS = [
+      { value: 0, label: `At start (0m)` },
+      { value: 5, label: `5m before` },
+      { value: 10, label: `10m before` },
+      { value: 15, label: `15m before` },
+      { value: 30, label: `30m before` },
+      { value: 60, label: `60m before` }
+    ];
+    var STORAGE_KEY = `todo-30-minute-time-blocker-reminders-state-v1`;
+    var WORLD_CLOCKS = [
+      { id: `new-york`, timeZone: `America/New_York` },
+      { id: `london`, timeZone: `Europe/London` },
+      { id: `tokyo`, timeZone: `Asia/Tokyo` }
+    ];
+
+    var state = {
+      selectedDate: getTodayDateStr(),
+      calendarRange: `workday`,
+      leftTab: `todos`,
+      todoFilter: `all`,
+      searchQuery: ``,
+      todos: [],
+      blocks: {},
+      reminderSettings: {
+        soundEnabled: true,
+        tone: `dual-chime`,
+        volume: 0.65,
+        browserNotifyEnabled: false,
+        defaultLeadMinutes: 10
+      },
+      activeAlerts: []
+    };
+
+    // Transient UI state (not persisted)
+    var ui = {
+      settingsOpen: false,
+      editingTodoId: null,
+      editingSlotKey: null,
+      slotEditorMode: `block`, // 'block' | 'assign'
+      pickingSlotForTodoId: null,
+      rangeAnchorSlot: null,
+      draggedTodoId: null,
+      audioCtx: null,
+      clockTimer: null
+    };
+
+    // =========================================================================
+    // Date & Time Utilities
+    // =========================================================================
+    function getTodayDateStr() {
+      var d = new Date();
+      var y = d.getFullYear();
+      var m = String(d.getMonth() + 1).padStart(2, `0`);
+      var day = String(d.getDate()).padStart(2, `0`);
+      return y + `-` + m + `-` + day;
+    }
+
+    function formatSlotTime(slotIndex) {
+      var totalMin = slotIndex * 30;
+      var hh = String(Math.floor(totalMin / 60)).padStart(2, `0`);
+      var mm = String(totalMin % 60).padStart(2, `0`);
+      return hh + `:` + mm;
+    }
+
+    function formatSlotRange(startSlot, spanCount) {
+      var endSlot = Math.min(48, startSlot + (spanCount || 1));
+      var endStr = endSlot === 48 ? `24:00` : formatSlotTime(endSlot);
+      return formatSlotTime(startSlot) + `–` + endStr;
+    }
+
+    function formatFriendlyDate(dateStr) {
+      if (!dateStr) return ``;
+      var parts = dateStr.split(`-`);
+      if (parts.length !== 3) return dateStr;
+      var d = new Date(Number(parts[0]), Number(parts[1]) - 1, Number(parts[2]));
+      return d.toLocaleDateString(`en-US`, {
+        weekday: `long`,
+        month: `short`,
+        day: `numeric`,
+        year: `numeric`
+      });
+    }
+
+    function parseDateTimeToMs(dateStr, minutesFromMidnight) {
+      var parts = dateStr.split(`-`);
+      if (parts.length !== 3) return 0;
+      var d = new Date(Number(parts[0]), Number(parts[1]) - 1, Number(parts[2]), 0, 0, 0, 0);
+      return d.getTime() + (minutesFromMidnight * 60000);
+    }
+
+    function parseHHMMToMinutes(hhmm) {
+      if (!hhmm || hhmm.indexOf(`:`) === -1) return null;
+      var parts = hhmm.split(`:`);
+      var h = Number(parts[0]);
+      var m = Number(parts[1]);
+      if (isNaN(h) || isNaN(m)) return null;
+      return h * 60 + m;
+    }
+
+    function formatMinutesToHHMM(totalMin) {
+      var norm = ((totalMin % 1440) + 1440) % 1440;
+      var hh = String(Math.floor(norm / 60)).padStart(2, `0`);
+      var mm = String(norm % 60).padStart(2, `0`);
+      return hh + `:` + mm;
+    }
+
+    function getCurrentSlotIndex() {
+      var now = new Date();
+      return Math.floor((now.getHours() * 60 + now.getMinutes()) / 30);
+    }
+
+    function makeBlockKey(dateStr, slotIndex) {
+      return dateStr + `|` + slotIndex;
+    }
+
+    function escapeHtml(str) {
+      if (str === null || str === undefined) return ``;
+      return String(str)
+        .replace(/&/g, `&amp;`)
+        .replace(/</g, `&lt;`)
+        .replace(/>/g, `&gt;`)
+        .replace(/"/g, `&quot;`)
+        .replace(/'/g, `&#39;`);
+    }
+
+    function generateId(prefix) {
+      return prefix + `_` + Date.now().toString(36) + `_` + Math.random().toString(36).slice(2, 6);
+    }
+
+    // =========================================================================
+    // Persistence via notebookAppApi with browser storage fallback
+    // =========================================================================
+    async function saveState() {
+      try {
+        if (window.notebookAppApi && typeof window.notebookAppApi.setAppState === `function`) {
+          await window.notebookAppApi.setAppState(state);
+        } else {
+          window.localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
+        }
+      } catch (err) {
+        try {
+          window.localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
+        } catch (storageError) {
+          setStatus(`Could not save workspace state.`, true);
+        }
+      }
+    }
+
+    async function loadState() {
+      var saved = null;
+      var loadError = null;
+      try {
+        if (window.notebookAppApi && typeof window.notebookAppApi.getAppState === `function`) {
+          saved = await window.notebookAppApi.getAppState();
+        }
+      } catch (err) {
+        loadError = err;
+      }
+
+      if (!saved) {
+        try {
+          var localState = window.localStorage.getItem(STORAGE_KEY);
+          if (localState) saved = JSON.parse(localState);
+        } catch (err) {
+          loadError = err;
+        }
+      }
+
+      if (saved && typeof saved === `object`) {
+        state.selectedDate = saved.selectedDate || getTodayDateStr();
+        state.calendarRange = saved.calendarRange === `full` ? `full` : `workday`;
+        state.leftTab = saved.leftTab === `reminders` ? `reminders` : `todos`;
+        state.todoFilter = saved.todoFilter || `all`;
+        state.searchQuery = saved.searchQuery || ``;
+        state.todos = Array.isArray(saved.todos) ? saved.todos : [];
+        state.blocks = saved.blocks && typeof saved.blocks === `object` ? saved.blocks : {};
+        if (saved.reminderSettings && typeof saved.reminderSettings === `object`) {
+          state.reminderSettings = {
+            soundEnabled: saved.reminderSettings.soundEnabled !== false,
+            tone: saved.reminderSettings.tone || `dual-chime`,
+            volume: typeof saved.reminderSettings.volume === `number` ? saved.reminderSettings.volume : 0.65,
+            browserNotifyEnabled: Boolean(saved.reminderSettings.browserNotifyEnabled),
+            defaultLeadMinutes: typeof saved.reminderSettings.defaultLeadMinutes === `number` ? saved.reminderSettings.defaultLeadMinutes : 10
+          };
+        }
+        state.activeAlerts = Array.isArray(saved.activeAlerts) ? saved.activeAlerts : [];
+      } else if (loadError) {
+        setStatus(`Could not load saved workspace state.`, true);
+      }
+    }
+
+    function setStatus(msg, isError) {
+      var el = document.getElementById(`workspace-status`);
+      if (!el) return;
+      el.textContent = msg || ``;
+      el.className = `status-bar` + (isError ? ` is-error` : (msg ? ` is-success` : ``));
+    }
+
+    // =========================================================================
+    // Audio Synthesis (Web Audio API — Zero External Audio Files)
+    // =========================================================================
+    function ensureAudioContext() {
+      if (!ui.audioCtx) {
+        var AudioCtx = window.AudioContext || window.webkitAudioContext;
+        if (AudioCtx) {
+          ui.audioCtx = new AudioCtx();
+        }
+      }
+      if (ui.audioCtx && ui.audioCtx.state === `suspended`) {
+        ui.audioCtx.resume().catch(function () {});
+      }
+      return ui.audioCtx;
+    }
+
+    function playToneNote(ctx, freq, startOffsetSec, durationSec, type, vol) {
+      var now = ctx.currentTime + startOffsetSec;
+      var osc = ctx.createOscillator();
+      var gain = ctx.createGain();
+      osc.type = type || `sine`;
+      osc.frequency.setValueAtTime(freq, now);
+      gain.gain.setValueAtTime(0.0001, now);
+      gain.gain.exponentialRampToValueAtTime(Math.max(0.01, vol), now + 0.02);
+      gain.gain.exponentialRampToValueAtTime(0.0001, now + durationSec);
+      osc.connect(gain);
+      gain.connect(ctx.destination);
+      osc.start(now);
+      osc.stop(now + durationSec + 0.03);
+    }
+
+    function playChime() {
+      if (!state.reminderSettings.soundEnabled) return;
+      var ctx = ensureAudioContext();
+      if (!ctx) return;
+      var vol = Math.max(0.05, Math.min(1, state.reminderSettings.volume));
+      var tone = state.reminderSettings.tone || `dual-chime`;
+
+      if (tone === `soft-bell`) {
+        playToneNote(ctx, 523.25, 0, 1.1, `sine`, vol * 0.45);
+        playToneNote(ctx, 1046.5, 0, 0.7, `sine`, vol * 0.15);
+      } else if (tone === `crisp-pulse`) {
+        playToneNote(ctx, 880, 0, 0.12, `triangle`, vol * 0.35);
+        playToneNote(ctx, 880, 0.16, 0.12, `triangle`, vol * 0.35);
+        playToneNote(ctx, 1174.66, 0.32, 0.35, `triangle`, vol * 0.4);
+      } else if (tone === `gentle-triad`) {
+        playToneNote(ctx, 523.25, 0, 0.55, `sine`, vol * 0.35);
+        playToneNote(ctx, 659.25, 0.14, 0.55, `sine`, vol * 0.35);
+        playToneNote(ctx, 783.99, 0.28, 0.75, `sine`, vol * 0.4);
+      } else {
+        // dual-chime default
+        playToneNote(ctx, 587.33, 0, 0.45, `sine`, vol * 0.4);
+        playToneNote(ctx, 880.0, 0.16, 0.75, `sine`, vol * 0.42);
+      }
+    }
+
+    // Unlock audio context on first user interaction
+    document.addEventListener(`pointerdown`, function () {
+      if (state.reminderSettings.soundEnabled) {
+        ensureAudioContext();
+      }
+    }, { once: true });
+
+    // =========================================================================
+    // Browser Notifications
+    // =========================================================================
+    function getBrowserNotifyStatus() {
+      if (typeof Notification === `undefined`) {
+        return `unavailable`;
+      }
+      return Notification.permission; // 'default' | 'granted' | 'denied'
+    }
+
+    function toggleBrowserNotifications() {
+      var status = getBrowserNotifyStatus();
+      if (status === `unavailable`) {
+        state.reminderSettings.browserNotifyEnabled = false;
+        updateNotifyPermissionNote(`Browser notifications are unavailable in this embedded frame. On-screen banners and audio chimes remain active.`);
+        renderReminderSettings();
+        saveState();
+        return;
+      }
+
+      if (state.reminderSettings.browserNotifyEnabled) {
+        state.reminderSettings.browserNotifyEnabled = false;
+        renderReminderSettings();
+        saveState();
+        return;
+      }
+
+      if (status === `granted`) {
+        state.reminderSettings.browserNotifyEnabled = true;
+        renderReminderSettings();
+        saveState();
+        return;
+      }
+
+      if (status === `denied`) {
+        state.reminderSettings.browserNotifyEnabled = false;
+        updateNotifyPermissionNote(`Permission was denied by the browser or sandbox. Enable notifications in browser site settings, or rely on on-screen banners and chimes.`);
+        renderReminderSettings();
+        saveState();
+        return;
+      }
+
+      try {
+        var req = Notification.requestPermission();
+        if (req && typeof req.then === `function`) {
+          req.then(function (perm) {
+            state.reminderSettings.browserNotifyEnabled = perm === `granted`;
+            if (perm !== `granted`) {
+              updateNotifyPermissionNote(`Browser notification permission was not granted (` + perm + `). On-screen banners and audio chimes remain active.`);
+            } else {
+              updateNotifyPermissionNote(`Browser desktop notifications enabled.`);
+            }
+            renderReminderSettings();
+            saveState();
+          }).catch(function () {
+            state.reminderSettings.browserNotifyEnabled = false;
+            updateNotifyPermissionNote(`Could not request notification permission in this context. On-screen alerts remain active.`);
+            renderReminderSettings();
+          });
+        }
+      } catch (err) {
+        state.reminderSettings.browserNotifyEnabled = false;
+        updateNotifyPermissionNote(`Browser notification request blocked by container policy.`);
+        renderReminderSettings();
+      }
+    }
+
+    function sendBrowserNotification(title, bodyText) {
+      if (!state.reminderSettings.browserNotifyEnabled) return;
+      if (typeof Notification === `undefined` || Notification.permission !== `granted`) return;
+      try {
+        new Notification(title, { body: bodyText });
+      } catch (err) {
+        // Ignore sandbox restriction
+      }
+    }
+
+    function updateNotifyPermissionNote(text) {
+      var el = document.getElementById(`notify-permission-note`);
+      if (el) el.textContent = text || ``;
+    }
+
+    // =========================================================================
+    // Reminder Engine & Real-Time Check
+    // =========================================================================
+    function collectDayReminders(dateStr) {
+      var items = [];
+
+      // 1. Todos with reminders (scheduled on dateStr, or unscheduled with dueDate === dateStr)
+      for (var i = 0; i < state.todos.length; i++) {
+        var t = state.todos[i];
+        var rem = t.reminder || { enabled: false, leadMinutes: state.reminderSettings.defaultLeadMinutes };
+        var isScheduledHere = t.scheduledDate === dateStr && t.scheduledStartSlot !== null && t.scheduledStartSlot !== undefined;
+        var isUnscheduledHere = !t.scheduledDate && (t.dueDate || state.selectedDate) === dateStr && Boolean(rem.customTime);
+
+        if (!isScheduledHere && !isUnscheduledHere) continue;
+
+        var targetMinutes = isScheduledHere ? (t.scheduledStartSlot * 30) : parseHHMMToMinutes(rem.customTime);
+        if (targetMinutes === null) continue;
+
+        var lead = Number(rem.leadMinutes || 0);
+        var targetMs = parseDateTimeToMs(dateStr, targetMinutes);
+        var triggerMs = rem.snoozedUntil ? rem.snoozedUntil : (targetMs - lead * 60000);
+        var occKey = dateStr + `|` + targetMinutes + `|` + lead;
+
+        items.push({
+          sourceType: `todo`,
+          sourceId: t.id,
+          title: t.title,
+          dateStr: dateStr,
+          targetMinutes: targetMinutes,
+          targetTimeStr: formatMinutesToHHMM(targetMinutes),
+          leadMinutes: lead,
+          enabled: Boolean(rem.enabled) && !t.done,
+          done: Boolean(t.done),
+          snoozedUntil: rem.snoozedUntil || null,
+          fired: rem.firedKey === occKey,
+          occurrenceKey: occKey,
+          targetMs: targetMs,
+          triggerMs: triggerMs
+        });
+      }
+
+      // 2. Blocked time slots on dateStr (dedupe grouped multi-slot blocks)
+      var seenGroups = {};
+      var slotKeys = Object.keys(state.blocks);
+      slotKeys.sort();
+      for (var k = 0; k < slotKeys.length; k++) {
+        var b = state.blocks[slotKeys[k]];
+        if (!b || b.date !== dateStr) continue;
+        if (b.groupId) {
+          if (seenGroups[b.groupId]) continue;
+          seenGroups[b.groupId] = true;
+        }
+        var bRem = b.reminder || { enabled: false, leadMinutes: state.reminderSettings.defaultLeadMinutes };
+        var bTargetMin = b.slotIndex * 30;
+        var bLead = Number(bRem.leadMinutes || 0);
+        var bTargetMs = parseDateTimeToMs(dateStr, bTargetMin);
+        var bTriggerMs = bRem.snoozedUntil ? bRem.snoozedUntil : (bTargetMs - bLead * 60000);
+        var bOccKey = dateStr + `|` + bTargetMin + `|` + bLead;
+
+        items.push({
+          sourceType: `block`,
+          sourceId: slotKeys[k],
+          title: b.title,
+          dateStr: dateStr,
+          targetMinutes: bTargetMin,
+          targetTimeStr: formatMinutesToHHMM(bTargetMin),
+          leadMinutes: bLead,
+          enabled: Boolean(bRem.enabled),
+          done: false,
+          snoozedUntil: bRem.snoozedUntil || null,
+          fired: bRem.firedKey === bOccKey,
+          occurrenceKey: bOccKey,
+          targetMs: bTargetMs,
+          triggerMs: bTriggerMs
+        });
+      }
+
+      items.sort(function (a, b) {
+        return a.triggerMs - b.triggerMs;
+      });
+
+      return items;
+    }
+
+    function evaluateReminders() {
+      var now = Date.now();
+      var todayStr = getTodayDateStr();
+      var items = collectDayReminders(todayStr);
+      var changed = false;
+      var newlyFired = [];
+
+      for (var i = 0; i < items.length; i++) {
+        var item = items[i];
+        if (!item.enabled || item.done) continue;
+
+        var isSnoozedDue = item.snoozedUntil && now >= item.snoozedUntil;
+        var windowEnd = item.targetMs + 20 * 60000; // trigger up to 20m after start if browser slept
+        var isRegularDue = !item.snoozedUntil && !item.fired && now >= item.triggerMs && now <= windowEnd;
+
+        if (isSnoozedDue || isRegularDue) {
+          if (item.sourceType === `todo`) {
+            var todo = findTodo(item.sourceId);
+            if (todo && todo.reminder) {
+              todo.reminder.firedKey = item.occurrenceKey;
+              todo.reminder.snoozedUntil = null;
+            }
+          } else {
+            var block = state.blocks[item.sourceId];
+            if (block && block.reminder) {
+              block.reminder.firedKey = item.occurrenceKey;
+              block.reminder.snoozedUntil = null;
+            }
+          }
+
+          var alreadyActive = state.activeAlerts.some(function (a) {
+            return a.sourceType === item.sourceType && a.sourceId === item.sourceId && a.occurrenceKey === item.occurrenceKey;
+          });
+
+          if (!alreadyActive || isSnoozedDue) {
+            // Remove old alert for same source if snoozed re-fired
+            state.activeAlerts = state.activeAlerts.filter(function (a) {
+              return !(a.sourceType === item.sourceType && a.sourceId === item.sourceId);
+            });
+            var alertObj = {
+              alertId: generateId(`al`),
+              sourceType: item.sourceType,
+              sourceId: item.sourceId,
+              title: item.title,
+              targetTimeStr: item.targetTimeStr,
+              dateStr: item.dateStr,
+              leadMinutes: item.leadMinutes,
+              occurrenceKey: item.occurrenceKey,
+              triggeredAt: now
+            };
+            state.activeAlerts.unshift(alertObj);
+            newlyFired.push(alertObj);
+            changed = true;
+          }
+        }
+      }
+
+      if (newlyFired.length > 0) {
+        playChime();
+        for (var j = 0; j < newlyFired.length; j++) {
+          var nf = newlyFired[j];
+          var leadDesc = nf.leadMinutes > 0 ? (`Starts in ` + nf.leadMinutes + ` min at ` + nf.targetTimeStr) : (`Starting now (` + nf.targetTimeStr + `)`);
+          sendBrowserNotification(`Reminder: ` + nf.title, leadDesc);
+        }
+      }
+
+      if (changed) {
+        saveState();
+        renderAll();
+      } else {
+        updateLiveClockAndCountdown();
+      }
+    }
+
+    function updateLiveClockAndCountdown() {
+      var nowDate = new Date();
+      var nowMs = nowDate.getTime();
+      var hh = String(nowDate.getHours()).padStart(2, `0`);
+      var mm = String(nowDate.getMinutes()).padStart(2, `0`);
+      var ss = String(nowDate.getSeconds()).padStart(2, `0`);
+
+      var clockEl = document.getElementById(`kpi-clock`);
+      if (clockEl) clockEl.textContent = hh + `:` + mm + `:` + ss;
+
+      updateWorldClocks(nowDate);
+
+      var todayStr = getTodayDateStr();
+      var items = collectDayReminders(todayStr);
+      var nextItem = null;
+      for (var i = 0; i < items.length; i++) {
+        if (items[i].enabled && !items[i].done && items[i].triggerMs > nowMs) {
+          nextItem = items[i];
+          break;
+        }
+      }
+
+      var captionEl = document.getElementById(`kpi-clock-caption`);
+      if (captionEl) {
+        if (nextItem) {
+          var diffMin = Math.max(1, Math.ceil((nextItem.triggerMs - nowMs) / 60000));
+          captionEl.textContent = `Next alert in ` + diffMin + `m: ` + nextItem.title;
+        } else {
+          captionEl.textContent = formatFriendlyDate(todayStr);
+        }
+      }
+    }
+
+    function updateWorldClocks(nowDate) {
+      for (var i = 0; i < WORLD_CLOCKS.length; i++) {
+        var clock = WORLD_CLOCKS[i];
+        var timeEl = document.getElementById(`world-clock-time-` + clock.id);
+        var dateEl = document.getElementById(`world-clock-date-` + clock.id);
+        var zoneEl = document.getElementById(`world-clock-zone-` + clock.id);
+        if (!timeEl || !dateEl || !zoneEl) continue;
+
+        timeEl.textContent = new Intl.DateTimeFormat(`en-GB`, {
+          timeZone: clock.timeZone,
+          hour: `2-digit`,
+          minute: `2-digit`,
+          hourCycle: `h23`
+        }).format(nowDate);
+        timeEl.dateTime = nowDate.toISOString();
+        dateEl.textContent = new Intl.DateTimeFormat(`en-GB`, {
+          timeZone: clock.timeZone,
+          weekday: `short`,
+          month: `short`,
+          day: `numeric`
+        }).format(nowDate);
+
+        var zoneParts = new Intl.DateTimeFormat(`en-US`, {
+          timeZone: clock.timeZone,
+          timeZoneName: `short`
+        }).formatToParts(nowDate);
+        for (var partIndex = 0; partIndex < zoneParts.length; partIndex++) {
+          if (zoneParts[partIndex].type === `timeZoneName`) {
+            zoneEl.textContent = zoneParts[partIndex].value;
+            break;
+          }
+        }
+      }
+    }
+
+    function initializeTimeConverter() {
+      var dateEl = document.getElementById(`converter-date`);
+      if (dateEl) dateEl.value = state.selectedDate || getTodayDateStr();
+    }
+
+    function getZonedDateParts(date, timeZone) {
+      var parts = new Intl.DateTimeFormat(`en-US`, {
+        timeZone: timeZone,
+        year: `numeric`,
+        month: `2-digit`,
+        day: `2-digit`,
+        hour: `2-digit`,
+        minute: `2-digit`,
+        second: `2-digit`,
+        hourCycle: `h23`
+      }).formatToParts(date);
+      var values = {};
+      for (var i = 0; i < parts.length; i++) {
+        if (parts[i].type !== `literal`) values[parts[i].type] = Number(parts[i].value);
+      }
+      return values;
+    }
+
+    function getTimeZoneOffsetMs(timeZone, timestampMs) {
+      var wholeSecondMs = Math.floor(timestampMs / 1000) * 1000;
+      var localParts = getZonedDateParts(new Date(wholeSecondMs), timeZone);
+      var localAsUtcMs = Date.UTC(
+        localParts.year,
+        localParts.month - 1,
+        localParts.day,
+        localParts.hour,
+        localParts.minute,
+        localParts.second
+      );
+      return localAsUtcMs - wholeSecondMs;
+    }
+
+    function resolveSourceTime(dateValue, timeValue, timeZone) {
+      var dateParts = dateValue.split(`-`).map(Number);
+      var timeParts = timeValue.split(`:`).map(Number);
+      var wallClockAsUtc = new Date(0);
+      wallClockAsUtc.setUTCFullYear(dateParts[0], dateParts[1] - 1, dateParts[2]);
+      wallClockAsUtc.setUTCHours(timeParts[0], timeParts[1], 0, 0);
+      var wallClockMs = wallClockAsUtc.getTime();
+      var offsets = {};
+
+      for (var hourOffset = -36; hourOffset <= 36; hourOffset += 6) {
+        var offset = getTimeZoneOffsetMs(timeZone, wallClockMs + hourOffset * 3600000);
+        offsets[offset] = true;
+      }
+
+      var matches = [];
+      Object.keys(offsets).forEach(function (offsetValue) {
+        var candidateMs = wallClockMs - Number(offsetValue);
+        var candidateParts = getZonedDateParts(new Date(candidateMs), timeZone);
+        if (
+          candidateParts.year === dateParts[0] &&
+          candidateParts.month === dateParts[1] &&
+          candidateParts.day === dateParts[2] &&
+          candidateParts.hour === timeParts[0] &&
+          candidateParts.minute === timeParts[1]
+        ) {
+          matches.push(candidateMs);
+        }
+      });
+
+      matches.sort(function (a, b) { return a - b; });
+      return {
+        timestamp: matches.length ? matches[0] : null,
+        ambiguous: matches.length > 1
+      };
+    }
+
+    function convertTimeZone(event) {
+      event.preventDefault();
+      var dateValue = document.getElementById(`converter-date`).value;
+      var timeValue = document.getElementById(`converter-time`).value;
+      var sourceZone = document.getElementById(`converter-source-zone`).value;
+      var targetZone = document.getElementById(`converter-target-zone`).value;
+      var resultEl = document.getElementById(`conversion-result`);
+      if (!dateValue || !timeValue || !sourceZone || !targetZone) return;
+
+      try {
+        var source = resolveSourceTime(dateValue, timeValue, sourceZone);
+        if (source.timestamp === null) {
+          resultEl.textContent = `That local time does not exist in the source time zone because of a daylight-saving transition.`;
+          resultEl.classList.add(`is-error`);
+          return;
+        }
+
+        var converted = new Intl.DateTimeFormat(`en-US`, {
+          timeZone: targetZone,
+          weekday: `long`,
+          year: `numeric`,
+          month: `long`,
+          day: `numeric`,
+          hour: `2-digit`,
+          minute: `2-digit`,
+          hourCycle: `h23`,
+          timeZoneName: `short`
+        }).format(new Date(source.timestamp));
+        resultEl.textContent = `Converted time: ` + converted +
+          (source.ambiguous ? ` (showing the earlier occurrence of this repeated daylight-saving time)` : ``);
+        resultEl.classList.remove(`is-error`);
+      } catch (err) {
+        resultEl.textContent = `Could not convert the time. Check the date and time zone selections.`;
+        resultEl.classList.add(`is-error`);
+      }
+    }
+
+    function triggerTestReminder() {
+      ensureAudioContext();
+      playChime();
+      var nowDate = new Date();
+      var timeStr = String(nowDate.getHours()).padStart(2, `0`) + `:` + String(nowDate.getMinutes()).padStart(2, `0`);
+      var testAlert = {
+        alertId: generateId(`test`),
+        sourceType: `test`,
+        sourceId: `preview`,
+        title: `Test Reminder — Time-Block Alert Verification`,
+        targetTimeStr: timeStr,
+        dateStr: state.selectedDate,
+        leadMinutes: state.reminderSettings.defaultLeadMinutes,
+        occurrenceKey: `test|` + Date.now(),
+        triggeredAt: Date.now()
+      };
+      state.activeAlerts.unshift(testAlert);
+      sendBrowserNotification(`Reminder Test`, `On-screen alerts, chimes, and notifications are working.`);
+      saveState();
+      renderAlerts();
+      setStatus(`Test alert banner and chime triggered.`, false);
+    }
+
+    function dismissAlert(alertId) {
+      state.activeAlerts = state.activeAlerts.filter(function (a) { return a.alertId !== alertId; });
+      saveState();
+      renderAlerts();
+    }
+
+    function snoozeAlert(alertId, minutes) {
+      var target = null;
+      for (var i = 0; i < state.activeAlerts.length; i++) {
+        if (state.activeAlerts[i].alertId === alertId) {
+          target = state.activeAlerts[i];
+          break;
+        }
+      }
+      if (!target) return;
+
+      var snoozeMs = Date.now() + minutes * 60000;
+      if (target.sourceType === `todo`) {
+        var todo = findTodo(target.sourceId);
+        if (todo && todo.reminder) {
+          todo.reminder.enabled = true;
+          todo.reminder.snoozedUntil = snoozeMs;
+        }
+      } else if (target.sourceType === `block`) {
+        var block = state.blocks[target.sourceId];
+        if (block && block.reminder) {
+          block.reminder.enabled = true;
+          block.reminder.snoozedUntil = snoozeMs;
+        }
+      }
+
+      state.activeAlerts = state.activeAlerts.filter(function (a) { return a.alertId !== alertId; });
+      saveState();
+      renderAll();
+      setStatus(`Snoozed "` + target.title + `" for ` + minutes + ` minutes.`, false);
+    }
+
+    function completeTodoFromAlert(alertId, todoId) {
+      toggleTodoDone(todoId);
+      dismissAlert(alertId);
+    }
+
+    // =========================================================================
+    // Todo Management
+    // =========================================================================
+    function findTodo(id) {
+      for (var i = 0; i < state.todos.length; i++) {
+        if (state.todos[i].id === id) return state.todos[i];
+      }
+      return null;
+    }
+
+    function clearTodoFormError() {
+      var input = document.getElementById(`new-todo-title`);
+      var err = document.getElementById(`new-todo-error`);
+      if (input) input.classList.remove(`has-error`);
+      if (err) err.textContent = ``;
+    }
+
+    function toggleNewTodoReminderInputs() {
+      var chk = document.getElementById(`new-todo-remind`);
+      var leadWrap = document.getElementById(`new-todo-lead-wrap`);
+      var customWrap = document.getElementById(`new-todo-custom-time-wrap`);
+      var slotSel = document.getElementById(`new-todo-slot`);
+      if (!chk) return;
+      var enabled = chk.checked;
+      if (leadWrap) leadWrap.style.opacity = enabled ? `1` : `0.45`;
+      if (customWrap) {
+        var hasSlot = slotSel && slotSel.value !== ``;
+        customWrap.style.opacity = (enabled && !hasSlot) ? `1` : `0.45`;
+      }
+    }
+
+    function onNewTodoSlotChange() {
+      toggleNewTodoReminderInputs();
+    }
+
+    function handleCreateTodo(ev) {
+      if (ev) ev.preventDefault();
+      var titleEl = document.getElementById(`new-todo-title`);
+      var errEl = document.getElementById(`new-todo-error`);
+      if (!titleEl) return;
+
+      var title = titleEl.value.trim();
+      if (!title) {
+        titleEl.classList.add(`has-error`);
+        if (errEl) errEl.textContent = `Enter a task title before adding.`;
+        titleEl.focus();
+        return;
+      }
+
+      var prioEl = document.getElementById(`new-todo-priority`);
+      var durEl = document.getElementById(`new-todo-duration`);
+      var slotEl = document.getElementById(`new-todo-slot`);
+      var catEl = document.getElementById(`new-todo-category`);
+      var remindEl = document.getElementById(`new-todo-remind`);
+      var leadEl = document.getElementById(`new-todo-lead`);
+      var customTimeEl = document.getElementById(`new-todo-custom-time`);
+
+      var slotsCount = durEl ? Number(durEl.value) : 1;
+      var slotVal = slotEl && slotEl.value !== `` ? Number(slotEl.value) : null;
+      var customTimeVal = customTimeEl ? customTimeEl.value : ``;
+
+      if (slotVal !== null) {
+        if (!canPlaceTodoAt(state.selectedDate, slotVal, slotsCount, null)) {
+          if (errEl) errEl.textContent = `That ` + (slotsCount * 30) + `-minute window overlaps an existing block or passes midnight. Pick another slot or shorten duration.`;
+          return;
+        }
+      }
+
+      var newTodo = {
+        id: generateId(`td`),
+        title: title,
+        priority: prioEl ? prioEl.value : `normal`,
+        category: catEl ? catEl.value : `deep-work`,
+        slotsCount: slotsCount,
+        done: false,
+        scheduledDate: slotVal !== null ? state.selectedDate : null,
+        scheduledStartSlot: slotVal,
+        dueDate: state.selectedDate,
+        reminder: {
+          enabled: remindEl ? remindEl.checked : false,
+          leadMinutes: leadEl ? Number(leadEl.value) : state.reminderSettings.defaultLeadMinutes,
+          customTime: slotVal === null ? customTimeVal : ``,
+          snoozedUntil: null,
+          firedKey: null
+        },
+        createdAt: Date.now()
+      };
+
+      state.todos.unshift(newTodo);
+      titleEl.value = ``;
+      if (slotEl) slotEl.value = ``;
+      if (customTimeEl) customTimeEl.value = ``;
+      clearTodoFormError();
+      toggleNewTodoReminderInputs();
+
+      saveState();
+      renderAll();
+      setStatus(`Added "` + newTodo.title + `".`, false);
+    }
+
+    function toggleTodoDone(todoId) {
+      var t = findTodo(todoId);
+      if (!t) return;
+      t.done = !t.done;
+      if (t.done && t.reminder) {
+        t.reminder.snoozedUntil = null;
+      }
+      saveState();
+      renderAll();
+    }
+
+    function deleteTodo(todoId) {
+      state.todos = state.todos.filter(function (t) { return t.id !== todoId; });
+      state.activeAlerts = state.activeAlerts.filter(function (a) {
+        return !(a.sourceType === `todo` && a.sourceId === todoId);
+      });
+      if (ui.editingTodoId === todoId) ui.editingTodoId = null;
+      if (ui.pickingSlotForTodoId === todoId) ui.pickingSlotForTodoId = null;
+      saveState();
+      renderAll();
+      setStatus(`Todo removed.`, false);
+    }
+
+    function toggleTodoInlineEdit(todoId) {
+      ui.editingTodoId = ui.editingTodoId === todoId ? null : todoId;
+      renderTodos();
+    }
+
+    function saveTodoInlineEdit(todoId) {
+      var t = findTodo(todoId);
+      if (!t) return;
+      var titleEl = document.getElementById(`edit-todo-title-` + todoId);
+      var prioEl = document.getElementById(`edit-todo-prio-` + todoId);
+      var durEl = document.getElementById(`edit-todo-dur-` + todoId);
+      var remChk = document.getElementById(`edit-todo-rem-` + todoId);
+      var leadEl = document.getElementById(`edit-todo-lead-` + todoId);
+      var timeEl = document.getElementById(`edit-todo-time-` + todoId);
+
+      var newTitle = titleEl ? titleEl.value.trim() : t.title;
+      if (!newTitle) return;
+
+      var newDur = durEl ? Number(durEl.value) : t.slotsCount;
+      if (t.scheduledDate && t.scheduledStartSlot !== null) {
+        if (!canPlaceTodoAt(t.scheduledDate, t.scheduledStartSlot, newDur, t.id)) {
+          setStatus(`Cannot expand duration: adjacent 30-minute slot is occupied.`, true);
+          return;
+        }
+      }
+
+      t.title = newTitle;
+      if (prioEl) t.priority = prioEl.value;
+      t.slotsCount = newDur;
+      if (!t.reminder) t.reminder = { enabled: false, leadMinutes: 10, customTime: ``, snoozedUntil: null, firedKey: null };
+      if (remChk) t.reminder.enabled = remChk.checked;
+      if (leadEl) t.reminder.leadMinutes = Number(leadEl.value);
+      if (timeEl && !t.scheduledDate) t.reminder.customTime = timeEl.value;
+      t.reminder.firedKey = null;
+      t.reminder.snoozedUntil = null;
+
+      ui.editingTodoId = null;
+      saveState();
+      renderAll();
+      setStatus(`Updated "` + t.title + `".`, false);
+    }
+
+    function startTodoPlacement(todoId) {
+      var t = findTodo(todoId);
+      if (!t) return;
+      ui.pickingSlotForTodoId = (ui.pickingSlotForTodoId === todoId) ? null : todoId;
+      ui.rangeAnchorSlot = null;
+      renderAll();
+    }
+
+    function cancelTodoPlacement() {
+      ui.pickingSlotForTodoId = null;
+      renderAll();
+    }
+
+    function unscheduleTodo(todoId) {
+      var t = findTodo(todoId);
+      if (!t) return;
+      t.scheduledDate = null;
+      t.scheduledStartSlot = null;
+      if (t.reminder) {
+        t.reminder.firedKey = null;
+        t.reminder.snoozedUntil = null;
+      }
+      saveState();
+      renderAll();
+      setStatus(`Unscheduled "` + t.title + `" from calendar.`, false);
+    }
+
+    function canPlaceTodoAt(dateStr, startSlot, slotsCount, ignoreTodoId) {
+      if (startSlot < 0 || startSlot + slotsCount > 48) return false;
+      for (var s = startSlot; s < startSlot + slotsCount; s++) {
+        var key = makeBlockKey(dateStr, s);
+        if (state.blocks[key]) return false;
+        var occupyingTodo = findTodoAtSlot(dateStr, s);
+        if (occupyingTodo && occupyingTodo.id !== ignoreTodoId) return false;
+      }
+      return true;
+    }
+
+    function assignTodoToSlot(todoId, dateStr, startSlot) {
+      var t = findTodo(todoId);
+      if (!t) return;
+      var count = t.slotsCount || 1;
+      if (!canPlaceTodoAt(dateStr, startSlot, count, t.id)) {
+        setStatus(`Cannot place "` + t.title + `" at ` + formatSlotTime(startSlot) + `: slot span overlaps existing reservation.`, true);
+        return;
+      }
+      t.scheduledDate = dateStr;
+      t.scheduledStartSlot = startSlot;
+      if (t.reminder) {
+        t.reminder.firedKey = null;
+        t.reminder.snoozedUntil = null;
+      }
+      ui.pickingSlotForTodoId = null;
+      ui.editingSlotKey = null;
+      saveState();
+      renderAll();
+      setStatus(`Scheduled "` + t.title + `" for ` + formatSlotRange(startSlot, count) + `.`, false);
+    }
+
+    function findTodoAtSlot(dateStr, slotIndex) {
+      for (var i = 0; i < state.todos.length; i++) {
+        var t = state.todos[i];
+        if (t.scheduledDate === dateStr && t.scheduledStartSlot !== null && t.scheduledStartSlot !== undefined) {
+          var end = t.scheduledStartSlot + (t.slotsCount || 1);
+          if (slotIndex >= t.scheduledStartSlot && slotIndex < end) {
+            return t;
+          }
+        }
+      }
+      return null;
+    }
+
+    function clearCompletedTodos(btn) {
+      var doneCount = state.todos.filter(function (t) { return t.done; }).length;
+      if (doneCount === 0) {
+        setStatus(`No completed todos to clear.`, false);
+        return;
+      }
+      if (btn.dataset.armed !== `true`) {
+        btn.dataset.armed = `true`;
+        btn.textContent = `Confirm clear (` + doneCount + `)?`;
+        setTimeout(function () {
+          if (btn && btn.dataset.armed === `true`) {
+            btn.dataset.armed = `false`;
+            btn.textContent = `Clear completed`;
+          }
+        }, 4000);
+        return;
+      }
+      btn.dataset.armed = `false`;
+      btn.textContent = `Clear completed`;
+      state.todos = state.todos.filter(function (t) { return !t.done; });
+      saveState();
+      renderAll();
+      setStatus(`Cleared ` + doneCount + ` completed task(s).`, false);
+    }
+
+    function resetWorkspace(btn) {
+      if (btn.dataset.armed !== `true`) {
+        btn.dataset.armed = `true`;
+        btn.textContent = `Click again to reset all`;
+        setTimeout(function () {
+          if (btn && btn.dataset.armed === `true`) {
+            btn.dataset.armed = `false`;
+            btn.textContent = `Reset workspace`;
+          }
+        }, 4000);
+        return;
+      }
+      btn.dataset.armed = `false`;
+      btn.textContent = `Reset workspace`;
+      state.todos = [];
+      state.blocks = {};
+      state.activeAlerts = [];
+      ui.editingTodoId = null;
+      ui.editingSlotKey = null;
+      ui.pickingSlotForTodoId = null;
+      ui.rangeAnchorSlot = null;
+      saveState();
+      renderAll();
+      setStatus(`Workspace reset to empty state.`, false);
+    }
+
+    // =========================================================================
+    // 30-Minute Slot Blocking & Interaction
+    // =========================================================================
+    function handleSlotClick(slotIndex, ev) {
+      if (ui.pickingSlotForTodoId) {
+        assignTodoToSlot(ui.pickingSlotForTodoId, state.selectedDate, slotIndex);
+        return;
+      }
+
+      if (ev && ev.shiftKey) {
+        var existingTodo = findTodoAtSlot(state.selectedDate, slotIndex);
+        var existingBlock = state.blocks[makeBlockKey(state.selectedDate, slotIndex)];
+        if (existingTodo || existingBlock) {
+          setStatus(`Range selection requires open 30-minute slots.`, true);
+          return;
+        }
+        if (ui.rangeAnchorSlot === null) {
+          ui.rangeAnchorSlot = slotIndex;
+          renderCalendar();
+          return;
+        } else {
+          var start = Math.min(ui.rangeAnchorSlot, slotIndex);
+          var end = Math.max(ui.rangeAnchorSlot, slotIndex);
+          var span = end - start + 1;
+          ui.rangeAnchorSlot = null;
+          if (!canPlaceTodoAt(state.selectedDate, start, span, null)) {
+            setStatus(`Selected range includes an occupied slot.`, true);
+            renderCalendar();
+            return;
+          }
+          createTimeBlockRange(state.selectedDate, start, span, `Focus Block`, `deep-work`, true, state.reminderSettings.defaultLeadMinutes);
+          return;
+        }
+      }
+
+      ui.rangeAnchorSlot = null;
+      openSlotEditor(slotIndex, `block`);
+    }
+
+    function clearRangeAnchor() {
+      ui.rangeAnchorSlot = null;
+      renderCalendar();
+    }
+
+    function openSlotEditor(slotIndex, mode) {
+      var key = makeBlockKey(state.selectedDate, slotIndex);
+      if (ui.editingSlotKey === key && ui.slotEditorMode === mode) {
+        ui.editingSlotKey = null;
+      } else {
+        ui.editingSlotKey = key;
+        ui.slotEditorMode = mode || `block`;
+      }
+      renderCalendar();
+    }
+
+    function closeSlotEditor() {
+      ui.editingSlotKey = null;
+      renderCalendar();
+    }
+
+    function setSlotPresetTitle(slotIndex, presetText, presetCategory) {
+      var input = document.getElementById(`slot-title-` + slotIndex);
+      var cat = document.getElementById(`slot-cat-` + slotIndex);
+      if (input) input.value = presetText;
+      if (cat && presetCategory) cat.value = presetCategory;
+    }
+
+    function saveSlotBlock(slotIndex) {
+      var titleEl = document.getElementById(`slot-title-` + slotIndex);
+      var catEl = document.getElementById(`slot-cat-` + slotIndex);
+      var spanEl = document.getElementById(`slot-span-` + slotIndex);
+      var remChk = document.getElementById(`slot-rem-` + slotIndex);
+      var leadEl = document.getElementById(`slot-lead-` + slotIndex);
+
+      var title = titleEl ? titleEl.value.trim() : ``;
+      if (!title) title = `Blocked Time`;
+      var category = catEl ? catEl.value : `deep-work`;
+      var span = spanEl ? Number(spanEl.value) : 1;
+      var remEnabled = remChk ? remChk.checked : false;
+      var leadMin = leadEl ? Number(leadEl.value) : state.reminderSettings.defaultLeadMinutes;
+
+      var existingKey = makeBlockKey(state.selectedDate, slotIndex);
+      if (state.blocks[existingKey] && span === 1) {
+        // Update single existing slot
+        state.blocks[existingKey].title = title;
+        state.blocks[existingKey].category = category;
+        state.blocks[existingKey].reminder = {
+          enabled: remEnabled,
+          leadMinutes: leadMin,
+          snoozedUntil: null,
+          firedKey: null
+        };
+        ui.editingSlotKey = null;
+        saveState();
+        renderAll();
+        setStatus(`Updated block at ` + formatSlotTime(slotIndex) + `.`, false);
+        return;
+      }
+
+      // Multi-slot or fresh block
+      if (slotIndex + span > 48) {
+        setStatus(`Selected duration extends past 24:00.`, true);
+        return;
+      }
+      for (var s = slotIndex; s < slotIndex + span; s++) {
+        if (findTodoAtSlot(state.selectedDate, s)) {
+          setStatus(`Slot ` + formatSlotTime(s) + ` has a scheduled todo. Unschedule it first.`, true);
+          return;
+        }
+        if (s !== slotIndex && state.blocks[makeBlockKey(state.selectedDate, s)]) {
+          setStatus(`Slot ` + formatSlotTime(s) + ` is already blocked.`, true);
+          return;
+        }
+      }
+
+      createTimeBlockRange(state.selectedDate, slotIndex, span, title, category, remEnabled, leadMin);
+    }
+
+    function createTimeBlockRange(dateStr, startSlot, span, title, category, remEnabled, leadMin) {
+      var groupId = span > 1 ? generateId(`grp`) : null;
+      for (var s = startSlot; s < startSlot + span; s++) {
+        var key = makeBlockKey(dateStr, s);
+        state.blocks[key] = {
+          id: generateId(`blk`),
+          groupId: groupId,
+          date: dateStr,
+          slotIndex: s,
+          title: title,
+          category: category,
+          reminder: {
+            enabled: remEnabled,
+            leadMinutes: leadMin,
+            snoozedUntil: null,
+            firedKey: null
+          }
+        };
+      }
+      ui.editingSlotKey = null;
+      saveState();
+      renderAll();
+      setStatus(`Blocked ` + formatSlotRange(startSlot, span) + ` as "` + title + `".`, false);
+    }
+
+    function assignSelectedTodoToSlot(slotIndex) {
+      var sel = document.getElementById(`slot-assign-select-` + slotIndex);
+      if (!sel || !sel.value) return;
+      assignTodoToSlot(sel.value, state.selectedDate, slotIndex);
+    }
+
+    function clearSlotBlock(slotIndex) {
+      var key = makeBlockKey(state.selectedDate, slotIndex);
+      if (state.blocks[key]) {
+        delete state.blocks[key];
+      }
+      state.activeAlerts = state.activeAlerts.filter(function (a) {
+        return !(a.sourceType === `block` && a.sourceId === key);
+      });
+      if (ui.editingSlotKey === key) ui.editingSlotKey = null;
+      saveState();
+      renderAll();
+      setStatus(`Cleared 30-minute block at ` + formatSlotTime(slotIndex) + `.`, false);
+    }
+
+    function toggleBlockReminderQuick(slotKey) {
+      var b = state.blocks[slotKey];
+      if (!b) return;
+      if (!b.reminder) {
+        b.reminder = { enabled: true, leadMinutes: state.reminderSettings.defaultLeadMinutes, snoozedUntil: null, firedKey: null };
+      } else {
+        b.reminder.enabled = !b.reminder.enabled;
+        b.reminder.firedKey = null;
+        b.reminder.snoozedUntil = null;
+      }
+      saveState();
+      renderAll();
+    }
+
+    function toggleTodoReminderQuick(todoId) {
+      var t = findTodo(todoId);
+      if (!t) return;
+      if (!t.reminder) {
+        t.reminder = { enabled: true, leadMinutes: state.reminderSettings.defaultLeadMinutes, customTime: ``, snoozedUntil: null, firedKey: null };
+      } else {
+        t.reminder.enabled = !t.reminder.enabled;
+        t.reminder.firedKey = null;
+        t.reminder.snoozedUntil = null;
+      }
+      saveState();
+      renderAll();
+    }
+
+    // Drag and drop handlers
+    function handleTodoDragStart(todoId, ev) {
+      ui.draggedTodoId = todoId;
+      if (ev && ev.dataTransfer) {
+        ev.dataTransfer.setData(`text/plain`, todoId);
+        ev.dataTransfer.effectAllowed = `move`;
+      }
+    }
+
+    function handleSlotDragOver(slotIndex, ev) {
+      if (ev) ev.preventDefault();
+      var row = document.getElementById(`slot-row-` + slotIndex);
+      if (row) row.classList.add(`is-drop-target`);
+    }
+
+    function handleSlotDragLeave(slotIndex) {
+      var row = document.getElementById(`slot-row-` + slotIndex);
+      if (row) row.classList.remove(`is-drop-target`);
+    }
+
+    function handleSlotDrop(slotIndex, ev) {
+      if (ev) ev.preventDefault();
+      handleSlotDragLeave(slotIndex);
+      var todoId = ui.draggedTodoId || (ev && ev.dataTransfer ? ev.dataTransfer.getData(`text/plain`) : null);
+      ui.draggedTodoId = null;
+      if (todoId) {
+        assignTodoToSlot(todoId, state.selectedDate, slotIndex);
+      }
+    }
+
+    // =========================================================================
+    // View & Settings Controls
+    // =========================================================================
+    function switchLeftTab(tabName) {
+      state.leftTab = tabName;
+      saveState();
+      renderTabs();
+    }
+
+    function setTodoFilter(filterName) {
+      state.todoFilter = filterName;
+      saveState();
+      renderTodos();
+    }
+
+    function setSearchQuery(val) {
+      state.searchQuery = val || ``;
+      renderTodos();
+    }
+
+    function setSelectedDate(dateStr) {
+      if (!dateStr) return;
+      state.selectedDate = dateStr;
+      ui.editingSlotKey = null;
+      ui.rangeAnchorSlot = null;
+      saveState();
+      renderAll();
+    }
+
+    function shiftSelectedDate(deltaDays) {
+      var parts = state.selectedDate.split(`-`);
+      var d = new Date(Number(parts[0]), Number(parts[1]) - 1, Number(parts[2]));
+      d.setDate(d.getDate() + deltaDays);
+      var y = d.getFullYear();
+      var m = String(d.getMonth() + 1).padStart(2, `0`);
+      var day = String(d.getDate()).padStart(2, `0`);
+      setSelectedDate(y + `-` + m + `-` + day);
+    }
+
+    function jumpToToday() {
+      setSelectedDate(getTodayDateStr());
+    }
+
+    function setCalendarRange(rangeMode) {
+      state.calendarRange = rangeMode;
+      saveState();
+      renderCalendar();
+    }
+
+    function toggleSettingsPanel() {
+      ui.settingsOpen = !ui.settingsOpen;
+      renderReminderSettings();
+    }
+
+    function toggleSoundQuick() {
+      state.reminderSettings.soundEnabled = !state.reminderSettings.soundEnabled;
+      if (state.reminderSettings.soundEnabled) {
+        ensureAudioContext();
+      }
+      saveState();
+      renderReminderSettings();
+      renderKPIs();
+    }
+
+    function updateReminderSetting(key, val) {
+      state.reminderSettings[key] = val;
+      if (key === `defaultLeadMinutes`) {
+        var newTodoLead = document.getElementById(`new-todo-lead`);
+        if (newTodoLead) newTodoLead.value = String(val);
+      }
+      saveState();
+      renderReminderSettings();
+    }
+
+    function updateVolumeFromSlider(val) {
+      var pct = Number(val);
+      state.reminderSettings.volume = pct / 100;
+      var pctEl = document.getElementById(`volume-pct`);
+      if (pctEl) pctEl.textContent = String(pct);
+      saveState();
+    }
+
+    function updateQueueItemLead(sourceType, sourceId, newLead) {
+      if (sourceType === `todo`) {
+        var t = findTodo(sourceId);
+        if (t && t.reminder) {
+          t.reminder.leadMinutes = Number(newLead);
+          t.reminder.firedKey = null;
+          t.reminder.snoozedUntil = null;
+        }
+      } else {
+        var b = state.blocks[sourceId];
+        if (b && b.reminder) {
+          b.reminder.leadMinutes = Number(newLead);
+          b.reminder.firedKey = null;
+          b.reminder.snoozedUntil = null;
+        }
+      }
+      saveState();
+      renderAll();
+    }
+
+    // =========================================================================
+    // Sample Day & CSV Export
+    // =========================================================================
+    function loadSampleDay() {
+      var d = state.selectedDate;
+      var curSlot = Math.max(16, Math.min(38, getCurrentSlotIndex() + 1));
+
+      var sampleTodos = [
+        {
+          id: generateId(`td`),
+          title: `Draft system design spec & latency targets`,
+          priority: `high`,
+          category: `deep-work`,
+          slotsCount: 2,
+          done: false,
+          scheduledDate: d,
+          scheduledStartSlot: curSlot,
+          dueDate: d,
+          reminder: { enabled: true, leadMinutes: 10, customTime: ``, snoozedUntil: null, firedKey: null },
+          createdAt: Date.now()
+        },
+        {
+          id: generateId(`td`),
+          title: `Review open pull requests & merge checks`,
+          priority: `normal`,
+          category: `admin`,
+          slotsCount: 1,
+          done: false,
+          scheduledDate: d,
+          scheduledStartSlot: Math.min(46, curSlot + 3),
+          dueDate: d,
+          reminder: { enabled: true, leadMinutes: 5, customTime: ``, snoozedUntil: null, firedKey: null },
+          createdAt: Date.now() + 1
+        },
+        {
+          id: generateId(`td`),
+          title: `Prepare weekly team sync agenda`,
+          priority: `normal`,
+          category: `meeting`,
+          slotsCount: 1,
+          done: false,
+          scheduledDate: null,
+          scheduledStartSlot: null,
+          dueDate: d,
+          reminder: { enabled: true, leadMinutes: 0, customTime: formatSlotTime(Math.min(47, curSlot + 4)), snoozedUntil: null, firedKey: null },
+          createdAt: Date.now() + 2
+        }
+      ];
+
+      // Only add if slots don't collide
+      for (var i = 0; i < sampleTodos.length; i++) {
+        var st = sampleTodos[i];
+        if (st.scheduledStartSlot !== null && !canPlaceTodoAt(d, st.scheduledStartSlot, st.slotsCount, null)) {
+          st.scheduledDate = null;
+          st.scheduledStartSlot = null;
+        }
+        state.todos.push(st);
+      }
+
+      var blockSlot = Math.min(47, curSlot + 2);
+      if (canPlaceTodoAt(d, blockSlot, 1, null)) {
+        state.blocks[makeBlockKey(d, blockSlot)] = {
+          id: generateId(`blk`),
+          groupId: null,
+          date: d,
+          slotIndex: blockSlot,
+          title: `Midday Walk & Screen Break`,
+          category: `personal`,
+          reminder: { enabled: true, leadMinutes: 5, snoozedUntil: null, firedKey: null }
+        };
+      }
+
+      saveState();
+      renderAll();
+      setStatus(`Loaded sample tasks and 30-minute time blocks for ` + d + `.`, false);
+    }
+
+    function exportScheduleCsv() {
+      var rows = [`Type,Date,TimeSlot,Title,Category,Status,ReminderEnabled,LeadMinutes`];
+      var d = state.selectedDate;
+
+      for (var s = 0; s < 48; s++) {
+        var key = makeBlockKey(d, s);
+        var b = state.blocks[key];
+        var t = findTodoAtSlot(d, s);
+        if (b) {
+          var bRem = b.reminder || {};
+          rows.push([
+            `TimeBlock`,
+            d,
+            formatSlotRange(s, 1),
+            `"` + String(b.title).replace(/"/g, `""`) + `"`,
+            b.category,
+            `Blocked`,
+            bRem.enabled ? `Yes` : `No`,
+            bRem.leadMinutes || 0
+          ].join(`,`));
+        } else if (t && t.scheduledStartSlot === s) {
+          var tRem = t.reminder || {};
+          rows.push([
+            `Todo`,
+            d,
+            formatSlotRange(s, t.slotsCount || 1),
+            `"` + String(t.title).replace(/"/g, `""`) + `"`,
+            t.category,
+            t.done ? `Done` : `Active`,
+            tRem.enabled ? `Yes` : `No`,
+            tRem.leadMinutes || 0
+          ].join(`,`));
+        }
+      }
+
+      // Unscheduled todos
+      for (var i = 0; i < state.todos.length; i++) {
+        var ut = state.todos[i];
+        if (!ut.scheduledDate) {
+          var uRem = ut.reminder || {};
+          rows.push([
+            `Todo`,
+            ut.dueDate || d,
+            uRem.customTime || `Unscheduled`,
+            `"` + String(ut.title).replace(/"/g, `""`) + `"`,
+            ut.category,
+            ut.done ? `Done` : `Active`,
+            uRem.enabled ? `Yes` : `No`,
+            uRem.leadMinutes || 0
+          ].join(`,`));
+        }
+      }
+
+      var csvContent = rows.join(`\n`);
+      if (window.notebookAppApi && typeof window.notebookAppApi.triggerFileDownload === `function`) {
+        window.notebookAppApi.triggerFileDownload({
+          content: csvContent,
+          contentType: `text/csv`,
+          encoding: `UTF-8`,
+          filename: `schedule-` + d + `.csv`
+        });
+        setStatus(`Exported schedule-` + d + `.csv.`, false);
+      }
+    }
+
+    // =========================================================================
+    // Rendering
+    // =========================================================================
+    function refreshIcons() {
+      if (window.lucide && typeof window.lucide.createIcons === `function`) {
+        window.lucide.createIcons();
+      }
+    }
+
+    function renderAll() {
+      renderAlerts();
+      renderKPIs();
+      renderReminderSettings();
+      renderTabs();
+      renderNewTodoSlotOptions();
+      renderTodos();
+      renderRemindersQueue();
+      renderCalendar();
+      refreshIcons();
+    }
+
+    function renderAlerts() {
+      var container = document.getElementById(`alert-stack`);
+      if (!container) return;
+
+      if (!state.activeAlerts || state.activeAlerts.length === 0) {
+        container.innerHTML = ``;
+        return;
+      }
+
+      var html = ``;
+      for (var i = 0; i < state.activeAlerts.length; i++) {
+        var al = state.activeAlerts[i];
+        var leadText = al.leadMinutes > 0
+          ? (`Scheduled ` + al.targetTimeStr + ` · ` + al.leadMinutes + `m lead alert`)
+          : (`Scheduled now (` + al.targetTimeStr + `)`);
+
+        html += `<div class="alert-banner` + (al.leadMinutes === 0 ? ` is-due-now` : ``) + `" role="alert">`;
+        html += `<div class="alert-banner-main">`;
+        html += `<i data-lucide="bell-ring" class="alert-banner-icon" aria-hidden="true"></i>`;
+        html += `<div>`;
+        html += `<p class="alert-banner-title">` + escapeHtml(al.title) + `</p>`;
+        html += `<div class="alert-banner-meta">` + escapeHtml(leadText) + `</div>`;
+        html += `</div></div>`;
+        html += `<div class="alert-banner-actions">`;
+        if (al.sourceType === `todo`) {
+          html += `<button type="button" class="btn btn-primary btn-compact" onclick="completeTodoFromAlert('` + al.alertId + `', '` + al.sourceId + `')">Mark Done</button>`;
+        }
+        if (al.sourceType !== `test`) {
+          html += `<button type="button" class="btn btn-secondary btn-compact" onclick="snoozeAlert('` + al.alertId + `', 5)">Snooze 5m</button>`;
+          html += `<button type="button" class="btn btn-secondary btn-compact" onclick="snoozeAlert('` + al.alertId + `', 10)">Snooze 10m</button>`;
+        }
+        html += `<button type="button" class="btn btn-ghost btn-compact" onclick="dismissAlert('` + al.alertId + `')">Dismiss</button>`;
+        html += `</div></div>`;
+      }
+      container.innerHTML = html;
+    }
+
+    function renderKPIs() {
+      var totalTodos = state.todos.length;
+      var doneTodos = state.todos.filter(function (t) { return t.done; }).length;
+      var pct = totalTodos > 0 ? Math.round((doneTodos / totalTodos) * 100) : 0;
+
+      var tasksVal = document.getElementById(`kpi-tasks`);
+      var tasksCap = document.getElementById(`kpi-tasks-caption`);
+      if (tasksVal) tasksVal.textContent = doneTodos + ` / ` + totalTodos;
+      if (tasksCap) {
+        tasksCap.textContent = totalTodos === 0
+          ? `Add your first task below`
+          : (pct + `% complete · ` + (totalTodos - doneTodos) + ` remaining`);
+      }
+
+      // Blocked slots on selectedDate (blocks + scheduled todos)
+      var blockedSlots = 0;
+      for (var s = 0; s < 48; s++) {
+        if (state.blocks[makeBlockKey(state.selectedDate, s)] || findTodoAtSlot(state.selectedDate, s)) {
+          blockedSlots++;
+        }
+      }
+      var hrs = (blockedSlots * 0.5).toFixed(1);
+      var blockedVal = document.getElementById(`kpi-blocked`);
+      var blockedCap = document.getElementById(`kpi-blocked-caption`);
+      if (blockedVal) blockedVal.textContent = hrs + ` hrs`;
+      if (blockedCap) blockedCap.textContent = blockedSlots + ` of 48 slots reserved on ` + state.selectedDate;
+
+      // Armed reminders on selectedDate
+      var dayReminders = collectDayReminders(state.selectedDate);
+      var armedCount = dayReminders.filter(function (r) { return r.enabled && !r.done; }).length;
+      var remVal = document.getElementById(`kpi-reminders`);
+      if (remVal) remVal.textContent = armedCount + ` armed`;
+
+      updateLiveClockAndCountdown();
+    }
+
+    function renderReminderSettings() {
+      var body = document.getElementById(`settings-body`);
+      var toggleBtn = document.getElementById(`btn-toggle-settings`);
+      if (body) body.className = `settings-body` + (ui.settingsOpen ? `` : ` is-collapsed`);
+      if (toggleBtn) toggleBtn.textContent = ui.settingsOpen ? `Hide Settings` : `Configure`;
+
+      var leadSel = document.getElementById(`setting-default-lead`);
+      if (leadSel) leadSel.value = String(state.reminderSettings.defaultLeadMinutes);
+
+      var toneSel = document.getElementById(`setting-tone`);
+      if (toneSel) toneSel.value = state.reminderSettings.tone;
+
+      var volSlider = document.getElementById(`setting-volume`);
+      var volPct = document.getElementById(`volume-pct`);
+      var pctVal = Math.round((state.reminderSettings.volume || 0.65) * 100);
+      if (volSlider) volSlider.value = String(pctVal);
+      if (volPct) volPct.textContent = String(pctVal);
+
+      // Quick Sound button
+      var qSoundBtn = document.getElementById(`btn-quick-sound`);
+      var qSoundLbl = document.getElementById(`label-quick-sound`);
+      if (qSoundLbl) qSoundLbl.textContent = `Sound: ` + (state.reminderSettings.soundEnabled ? `On` : `Muted`);
+      if (qSoundBtn) qSoundBtn.className = `btn btn-compact ` + (state.reminderSettings.soundEnabled ? `btn-secondary` : `btn-ghost`);
+
+      // Quick Browser Notify button
+      var perm = getBrowserNotifyStatus();
+      var qNotifyBtn = document.getElementById(`btn-quick-notify`);
+      var qNotifyLbl = document.getElementById(`label-quick-notify`);
+      var reqBtn = document.getElementById(`btn-enable-browser-notify`);
+
+      var isNotifyOn = state.reminderSettings.browserNotifyEnabled && perm === `granted`;
+      if (qNotifyLbl) {
+        qNotifyLbl.textContent = perm === `unavailable` ? `Browser: N/A` : (`Browser: ` + (isNotifyOn ? `On` : `Off`));
+      }
+      if (qNotifyBtn) {
+        qNotifyBtn.className = `btn btn-compact ` + (isNotifyOn ? `btn-toggle-active` : `btn-ghost`);
+      }
+      if (reqBtn) {
+        reqBtn.textContent = isNotifyOn ? `Disable Desktop Alerts` : (perm === `granted` ? `Enable Desktop Alerts` : `Request Permission`);
+      }
+
+      var statusLine = document.getElementById(`settings-status-line`);
+      if (statusLine) {
+        var toneNames = {
+          'dual-chime': `Dual Chime`,
+          'soft-bell': `Soft Bell`,
+          'crisp-pulse': `Crisp Pulse`,
+          'gentle-triad': `Gentle Triad`
+        };
+        statusLine.textContent =
+          `Default lead: ` + state.reminderSettings.defaultLeadMinutes + `m · ` +
+          `On-screen banners: Always on · ` +
+          `Audio: ` + (state.reminderSettings.soundEnabled ? toneNames[state.reminderSettings.tone] : `Muted`) + ` · ` +
+          `Desktop: ` + (isNotifyOn ? `Active` : `Off`);
+      }
+    }
+
+    function renderTabs() {
+      var tTodos = document.getElementById(`tab-todos`);
+      var tRem = document.getElementById(`tab-reminders`);
+      var vTodos = document.getElementById(`view-todos`);
+      var vRem = document.getElementById(`view-reminders`);
+
+      var isTodos = state.leftTab !== `reminders`;
+      if (tTodos) {
+        tTodos.className = `tab-btn` + (isTodos ? ` is-active` : ``);
+        tTodos.setAttribute(`aria-selected`, String(isTodos));
+      }
+      if (tRem) {
+        tRem.className = `tab-btn` + (!isTodos ? ` is-active` : ``);
+        tRem.setAttribute(`aria-selected`, String(!isTodos));
+      }
+      if (vTodos) vTodos.style.display = isTodos ? `block` : `none`;
+      if (vRem) vRem.style.display = !isTodos ? `block` : `none`;
+
+      var bTodos = document.getElementById(`badge-todos`);
+      var bRem = document.getElementById(`badge-reminders`);
+      if (bTodos) bTodos.textContent = String(state.todos.filter(function (t) { return !t.done; }).length);
+      if (bRem) {
+        var dayItems = collectDayReminders(state.selectedDate);
+        bRem.textContent = String(dayItems.filter(function (r) { return r.enabled && !r.done; }).length);
+      }
+    }
+
+    function renderNewTodoSlotOptions() {
+      var sel = document.getElementById(`new-todo-slot`);
+      if (!sel) return;
+      var prev = sel.value;
+      var html = `<option value="">Leave unscheduled</option>`;
+      for (var s = 0; s < 48; s++) {
+        var occupied = state.blocks[makeBlockKey(state.selectedDate, s)] || findTodoAtSlot(state.selectedDate, s);
+        var label = formatSlotRange(s, 1) + (occupied ? ` (occupied)` : ``);
+        html += `<option value="` + s + `"` + (occupied ? ` disabled` : ``) + `>` + label + `</option>`;
+      }
+      sel.innerHTML = html;
+      if (prev !== ``) sel.value = prev;
+    }
+
+    function renderTodos() {
+      var filters = [`all`, `active`, `scheduled`, `unscheduled`, `done`];
+      for (var f = 0; f < filters.length; f++) {
+        var fBtn = document.getElementById(`filter-` + filters[f]);
+        if (fBtn) fBtn.className = `filter-btn` + (state.todoFilter === filters[f] ? ` is-active` : ``);
+      }
+
+      var container = document.getElementById(`todo-list-container`);
+      if (!container) return;
+
+      var query = (state.searchQuery || ``).trim().toLowerCase();
+      var filtered = state.todos.filter(function (t) {
+        if (state.todoFilter === `active` && t.done) return false;
+        if (state.todoFilter === `done` && !t.done) return false;
+        if (state.todoFilter === `scheduled` && !t.scheduledDate) return false;
+        if (state.todoFilter === `unscheduled` && t.scheduledDate) return false;
+        if (query) {
+          var matchTitle = t.title.toLowerCase().indexOf(query) !== -1;
+          var matchCat = (t.category || ``).toLowerCase().indexOf(query) !== -1;
+          if (!matchTitle && !matchCat) return false;
+        }
+        return true;
+      });
+
+      if (state.todos.length === 0) {
+        container.innerHTML =
+          `<div class="empty-state">` +
+          `<h3 class="subhead">No todos yet</h3>` +
+          `<p class="helper-text" style="margin:0;">Create your first task above, assign it to a 30-minute calendar slot, or load a sample day to test reminders and chimes.</p>` +
+          `<div style="display:flex; flex-wrap:wrap; gap:var(--space-sm); margin-top:var(--space-xs);">` +
+          `<button type="button" class="btn btn-primary btn-compact" onclick="focusNewTodoInput()">Create first todo</button>` +
+          `<button type="button" class="btn btn-secondary btn-compact" onclick="loadSampleDay()">Load sample day</button>` +
+          `</div></div>`;
+        return;
+      }
+
+      if (filtered.length === 0) {
+        container.innerHTML =
+          `<div class="empty-state">` +
+          `<h3 class="subhead">No matching todos</h3>` +
+          `<p class="helper-text" style="margin:0;">Adjust your filter or search query to view your tasks.</p>` +
+          `<button type="button" class="btn btn-secondary btn-compact" onclick="setTodoFilter('all')">Show all todos</button>` +
+          `</div>`;
+        return;
+      }
+
+      var html = `<div class="todo-list">`;
+      for (var i = 0; i < filtered.length; i++) {
+        var t = filtered[i];
+        var isPicking = ui.pickingSlotForTodoId === t.id;
+        var isEditing = ui.editingTodoId === t.id;
+        var rem = t.reminder || { enabled: false, leadMinutes: 10, customTime: `` };
+
+        html += `<div class="todo-card` + (t.done ? ` is-done` : ``) + (isPicking ? ` is-picking` : ``) + `" draggable="true" ondragstart="handleTodoDragStart('` + t.id + `', event)">`;
+        html += `<div class="todo-card-top">`;
+        html += `<input type="checkbox" class="checkbox-input" aria-label="Mark ` + escapeHtml(t.title) + ` complete"` + (t.done ? ` checked` : ``) + ` onchange="toggleTodoDone('` + t.id + `')">`;
+        html += `<div class="todo-main">`;
+        html += `<div class="todo-title">` + escapeHtml(t.title) + `</div>`;
+        html += `<div class="todo-meta">`;
+
+        if (t.priority === `high`) {
+          html += `<span class="tag tag-error">High</span>`;
+        } else if (t.priority === `low`) {
+          html += `<span class="tag tag-neutral">Low</span>`;
+        }
+
+        html += `<span class="tag tag-neutral mono-num">` + ((t.slotsCount || 1) * 30) + `m</span>`;
+
+        if (t.scheduledDate && t.scheduledStartSlot !== null) {
+          html += `<span class="tag mono-num">` + t.scheduledDate + ` · ` + formatSlotRange(t.scheduledStartSlot, t.slotsCount) + `</span>`;
+        } else {
+          html += `<span class="tag tag-neutral">Unscheduled</span>`;
+        }
+
+        if (rem.enabled) {
+          var remBadgeText = rem.snoozedUntil
+            ? `Snoozed`
+            : (t.scheduledDate ? (`Bell: -` + rem.leadMinutes + `m`) : (rem.customTime ? (`Bell: ` + rem.customTime + ` (-` + rem.leadMinutes + `m)`) : `Needs time`));
+          html += `<span class="tag ` + (rem.snoozedUntil ? `tag-warning` : `tag-positive`) + ` mono-num">` + remBadgeText + `</span>`;
+        }
+
+        html += `</div></div></div>`;
+
+        // Action Buttons
+        html += `<div class="todo-actions">`;
+        html += `<button type="button" class="btn btn-ghost btn-compact" onclick="startTodoPlacement('` + t.id + `')">` + (isPicking ? `Picking Slot…` : (t.scheduledDate ? `Move Slot` : `Assign Slot`)) + `</button>`;
+        if (t.scheduledDate) {
+          html += `<button type="button" class="btn btn-ghost btn-compact" onclick="unscheduleTodo('` + t.id + `')">Unschedule</button>`;
+        }
+        html += `<button type="button" class="btn btn-ghost btn-compact" onclick="toggleTodoReminderQuick('` + t.id + `')">` + (rem.enabled ? `Mute Bell` : `Add Bell`) + `</button>`;
+        html += `<button type="button" class="btn btn-ghost btn-compact" onclick="toggleTodoInlineEdit('` + t.id + `')">` + (isEditing ? `Close` : `Edit`) + `</button>`;
+        html += `<button type="button" class="btn btn-danger-ghost btn-compact" onclick="deleteTodo('` + t.id + `')">Delete</button>`;
+        html += `</div>`;
+
+        if (isEditing) {
+          html += `<div class="inline-editor">`;
+          html += `<div class="field-group"><label class="field-label" for="edit-todo-title-` + t.id + `">Task title</label><input id="edit-todo-title-` + t.id + `" class="input" type="text" value="` + escapeHtml(t.title) + `"></div>`;
+          html += `<div class="form-row-2">`;
+          html += `<div class="field-group"><label class="field-label" for="edit-todo-prio-` + t.id + `">Priority</label><select id="edit-todo-prio-` + t.id + `" class="select">`;
+          html += `<option value="high"` + (t.priority === `high` ? ` selected` : ``) + `>High Priority</option>`;
+          html += `<option value="normal"` + (t.priority === `normal` ? ` selected` : ``) + `>Normal</option>`;
+          html += `<option value="low"` + (t.priority === `low` ? ` selected` : ``) + `>Low</option>`;
+          html += `</select></div>`;
+          html += `<div class="field-group"><label class="field-label" for="edit-todo-dur-` + t.id + `">Duration</label><select id="edit-todo-dur-` + t.id + `" class="select">`;
+          for (var dOpt = 1; dOpt <= 4; dOpt++) {
+            html += `<option value="` + dOpt + `"` + ((t.slotsCount || 1) === dOpt ? ` selected` : ``) + `>` + (dOpt * 30) + ` min (` + dOpt + ` slot` + (dOpt > 1 ? `s` : ``) + `)</option>`;
+          }
+          html += `</select></div></div>`;
+
+          html += `<div class="form-row-2">`;
+          html += `<label class="checkbox-row"><input type="checkbox" id="edit-todo-rem-` + t.id + `" class="checkbox-input"` + (rem.enabled ? ` checked` : ``) + `><span>Enable reminder</span></label>`;
+          html += `<div class="field-group"><label class="field-label" for="edit-todo-lead-` + t.id + `">Lead time</label><select id="edit-todo-lead-` + t.id + `" class="select">`;
+          for (var lIdx = 0; lIdx < LEAD_OPTIONS.length; lIdx++) {
+            var opt = LEAD_OPTIONS[lIdx];
+            html += `<option value="` + opt.value + `"` + (Number(rem.leadMinutes) === opt.value ? ` selected` : ``) + `>` + opt.label + `</option>`;
+          }
+          html += `</select></div></div>`;
+
+          if (!t.scheduledDate) {
+            html += `<div class="field-group"><label class="field-label" for="edit-todo-time-` + t.id + `">Reminder time (for unscheduled task)</label><input id="edit-todo-time-` + t.id + `" class="input" type="time" value="` + escapeHtml(rem.customTime || ``) + `"></div>`;
+          }
+
+          html += `<div style="display:flex; gap:var(--space-sm); flex-wrap:wrap;">`;
+          html += `<button type="button" class="btn btn-primary btn-compact" onclick="saveTodoInlineEdit('` + t.id + `')">Save Changes</button>`;
+          html += `<button type="button" class="btn btn-secondary btn-compact" onclick="toggleTodoInlineEdit('` + t.id + `')">Cancel</button>`;
+          html += `</div></div>`;
+        }
+
+        html += `</div>`;
+      }
+      html += `</div>`;
+      container.innerHTML = html;
+    }
+
+    function focusNewTodoInput() {
+      var el = document.getElementById(`new-todo-title`);
+      if (el) el.focus();
+    }
+
+    function renderRemindersQueue() {
+      var dateLbl = document.getElementById(`queue-date-label`);
+      if (dateLbl) dateLbl.textContent = state.selectedDate;
+
+      var container = document.getElementById(`reminders-queue-container`);
+      if (!container) return;
+
+      var items = collectDayReminders(state.selectedDate);
+      if (items.length === 0) {
+        container.innerHTML =
+          `<div class="empty-state">` +
+          `<h3 class="subhead">No scheduled reminders for ` + state.selectedDate + `</h3>` +
+          `<p class="helper-text" style="margin:0;">Schedule a todo or block a 30-minute slot with a reminder enabled to see and manage upcoming triggers here.</p>` +
+          `</div>`;
+        return;
+      }
+
+      var html = ``;
+      for (var i = 0; i < items.length; i++) {
+        var r = items[i];
+        var trigDate = new Date(r.triggerMs);
+        var trigStr = String(trigDate.getHours()).padStart(2, `0`) + `:` + String(trigDate.getMinutes()).padStart(2, `0`);
+        var cardCls = `queue-card` + (!r.enabled ? ` is-disabled` : (r.snoozedUntil ? ` is-snoozed` : (r.fired ? ` is-fired` : ``)));
+
+        html += `<div class="` + cardCls + `">`;
+        html += `<div class="queue-card-top">`;
+        html += `<div>`;
+        html += `<span class="label">` + (r.sourceType === `todo` ? `Todo` : `Time Block`) + ` · Target ` + r.targetTimeStr + `</span>`;
+        html += `<div class="todo-title" style="margin-top:2px;">` + escapeHtml(r.title) + `</div>`;
+        html += `</div>`;
+
+        if (r.done) {
+          html += `<span class="tag tag-positive">Completed</span>`;
+        } else if (!r.enabled) {
+          html += `<span class="tag tag-neutral">Muted</span>`;
+        } else if (r.snoozedUntil) {
+          html += `<span class="tag tag-warning mono-num">Snoozed → ` + trigStr + `</span>`;
+        } else if (r.fired) {
+          html += `<span class="tag tag-positive mono-num">Fired (` + trigStr + `)</span>`;
+        } else {
+          html += `<span class="tag mono-num">Triggers at ` + trigStr + `</span>`;
+        }
+        html += `</div>`;
+
+        html += `<div class="form-row-2" style="margin-top:var(--space-xs);">`;
+        html += `<div class="field-group"><label class="field-label" for="q-lead-` + i + `">Lead time</label><select id="q-lead-` + i + `" class="select" onchange="updateQueueItemLead('` + r.sourceType + `', '` + r.sourceId + `', this.value)">`;
+        for (var l = 0; l < LEAD_OPTIONS.length; l++) {
+          var opt = LEAD_OPTIONS[l];
+          html += `<option value="` + opt.value + `"` + (r.leadMinutes === opt.value ? ` selected` : ``) + `>` + opt.label + `</option>`;
+        }
+        html += `</select></div>`;
+
+        html += `<div style="display:flex; gap:var(--space-sm); align-items:flex-end;">`;
+        if (r.sourceType === `todo`) {
+          html += `<button type="button" class="btn btn-secondary btn-compact" onclick="toggleTodoReminderQuick('` + r.sourceId + `')">` + (r.enabled ? `Mute` : `Arm`) + `</button>`;
+        } else {
+          html += `<button type="button" class="btn btn-secondary btn-compact" onclick="toggleBlockReminderQuick('` + r.sourceId + `')">` + (r.enabled ? `Mute` : `Arm`) + `</button>`;
+        }
+        html += `</div></div></div>`;
+      }
+      container.innerHTML = html;
+    }
+
+    function renderCalendar() {
+      var datePicker = document.getElementById(`calendar-date-picker`);
+      if (datePicker) datePicker.value = state.selectedDate;
+
+      var rangeSel = document.getElementById(`calendar-range-select`);
+      if (rangeSel) rangeSel.value = state.calendarRange;
+
+      var dayHeading = document.getElementById(`calendar-day-heading`);
+      if (dayHeading) dayHeading.textContent = formatFriendlyDate(state.selectedDate);
+
+      var placementBanner = document.getElementById(`placement-banner`);
+      var placementText = document.getElementById(`placement-banner-text`);
+      if (placementBanner) {
+        if (ui.pickingSlotForTodoId) {
+          var pTodo = findTodo(ui.pickingSlotForTodoId);
+          placementBanner.style.display = `flex`;
+          if (placementText && pTodo) {
+            placementText.textContent = `Pick a 30-minute slot for "` + pTodo.title + `" (` + ((pTodo.slotsCount || 1) * 30) + `m)`;
+          }
+        } else {
+          placementBanner.style.display = `none`;
+        }
+      }
+
+      var rangeBanner = document.getElementById(`range-banner`);
+      var rangeText = document.getElementById(`range-banner-text`);
+      if (rangeBanner) {
+        if (ui.rangeAnchorSlot !== null) {
+          rangeBanner.style.display = `flex`;
+          if (rangeText) rangeText.textContent = `Range start anchored at ` + formatSlotTime(ui.rangeAnchorSlot);
+        } else {
+          rangeBanner.style.display = `none`;
+        }
+      }
+
+      var container = document.getElementById(`calendar-slots-container`);
+      if (!container) return;
+
+      var startSlot = state.calendarRange === `full` ? 0 : 12; // 06:00
+      var endSlot = state.calendarRange === `full` ? 48 : 44;  // 22:00
+      var isToday = state.selectedDate === getTodayDateStr();
+      var currentSlot = isToday ? getCurrentSlotIndex() : -1;
+      var unscheduledActive = state.todos.filter(function (t) { return !t.done && !t.scheduledDate; });
+
+      var html = ``;
+      for (var s = startSlot; s < endSlot; s++) {
+        var slotKey = makeBlockKey(state.selectedDate, s);
+        var block = state.blocks[slotKey];
+        var todo = findTodoAtSlot(state.selectedDate, s);
+        var isEditing = ui.editingSlotKey === slotKey;
+        var isHourStart = s % 2 === 0;
+        var isNow = s === currentSlot;
+        var isAnchor = ui.rangeAnchorSlot === s;
+
+        var rowCls = `slot-row` + (isHourStart ? ` is-hour-start` : ` is-half-hour`) + (isNow ? ` is-now-slot` : ``) + (isAnchor ? ` is-range-anchor` : ``);
+
+        if (todo) {
+          rowCls += ` is-todo-slot` + (todo.done ? ` is-todo-done` : ``);
+        } else if (block) {
+          rowCls += ` is-block-` + (block.category || `deep-work`);
+        } else {
+          rowCls += ` is-open`;
+        }
+
+        html += `<div id="slot-row-` + s + `" class="` + rowCls + `" ondragover="handleSlotDragOver(` + s + `, event)" ondragleave="handleSlotDragLeave(` + s + `)" ondrop="handleSlotDrop(` + s + `, event)">`;
+
+        // Left Time Rail
+        html += `<div class="slot-time-col">`;
+        html += `<span class="slot-time-label">` + formatSlotRange(s, 1) + `</span>`;
+        if (isNow) {
+          html += `<span class="slot-now-badge">Now</span>`;
+        }
+        html += `</div>`;
+
+        // Right Content Area
+        html += `<div class="slot-content-col">`;
+
+        if (todo) {
+          var isHead = todo.scheduledStartSlot === s;
+          var tRem = todo.reminder || {};
+          html += `<div class="slot-row-header">`;
+          html += `<div class="slot-title-group">`;
+          if (isHead) {
+            html += `<input type="checkbox" class="checkbox-input" aria-label="Toggle ` + escapeHtml(todo.title) + `" ` + (todo.done ? `checked` : ``) + ` onchange="toggleTodoDone('` + todo.id + `')">`;
+            html += `<span class="slot-title">` + escapeHtml(todo.title) + `</span>`;
+            html += `<span class="tag tag-neutral mono-num">` + ((todo.slotsCount || 1) * 30) + `m</span>`;
+            if (tRem.enabled && !todo.done) {
+              html += `<span class="tag tag-positive mono-num">Bell -` + tRem.leadMinutes + `m</span>`;
+            }
+          } else {
+            html += `<span class="slot-open-label">↳ Continuation · ` + escapeHtml(todo.title) + `</span>`;
+          }
+          html += `</div>`;
+
+          if (isHead) {
+            html += `<div class="slot-actions">`;
+            html += `<button type="button" class="btn btn-ghost btn-compact" onclick="toggleTodoReminderQuick('` + todo.id + `')">` + (tRem.enabled ? `Mute` : `Bell`) + `</button>`;
+            html += `<button type="button" class="btn btn-ghost btn-compact" onclick="unscheduleTodo('` + todo.id + `')">Clear</button>`;
+            html += `</div>`;
+          }
+          html += `</div>`;
+        } else if (block) {
+          var bRem = block.reminder || {};
+          var catInfo = CATEGORIES[block.category] || CATEGORIES[`deep-work`];
+          html += `<div class="slot-row-header">`;
+          html += `<div class="slot-title-group">`;
+          html += `<span class="slot-title">` + escapeHtml(block.title) + `</span>`;
+          html += `<span class="tag tag-neutral">` + escapeHtml(catInfo.label) + `</span>`;
+          if (bRem.enabled) {
+            html += `<span class="tag tag-positive mono-num">Bell -` + bRem.leadMinutes + `m</span>`;
+          }
+          html += `</div>`;
+          html += `<div class="slot-actions">`;
+          html += `<button type="button" class="btn btn-ghost btn-compact" onclick="toggleBlockReminderQuick('` + slotKey + `')">` + (bRem.enabled ? `Mute` : `Bell`) + `</button>`;
+          html += `<button type="button" class="btn btn-ghost btn-compact" onclick="openSlotEditor(` + s + `, 'block')">` + (isEditing ? `Close` : `Edit`) + `</button>`;
+          html += `<button type="button" class="btn btn-danger-ghost btn-compact" onclick="clearSlotBlock(` + s + `)">Unblock</button>`;
+          html += `</div>`;
+          html += `</div>`;
+        } else {
+          // Open 30-min slot
+          html += `<div class="slot-row-header">`;
+          if (ui.pickingSlotForTodoId) {
+            var targetTodo = findTodo(ui.pickingSlotForTodoId);
+            var fits = targetTodo && canPlaceTodoAt(state.selectedDate, s, targetTodo.slotsCount || 1, targetTodo.id);
+            html += `<span class="slot-open-label">` + (fits ? `Click to place here` : `Insufficient consecutive open slots`) + `</span>`;
+            if (fits) {
+              html += `<button type="button" class="btn btn-primary btn-compact" onclick="assignTodoToSlot('` + ui.pickingSlotForTodoId + `', '` + state.selectedDate + `', ` + s + `)">Place Here</button>`;
+            }
+          } else {
+            html += `<span class="slot-open-label">Open 30m slot</span>`;
+            html += `<div class="slot-actions">`;
+            html += `<button type="button" class="btn btn-ghost btn-compact" onclick="handleSlotClick(` + s + `, event)">+ Block Time</button>`;
+            if (unscheduledActive.length > 0) {
+              html += `<button type="button" class="btn btn-ghost btn-compact" onclick="openSlotEditor(` + s + `, 'assign')">Assign Todo</button>`;
+            }
+            html += `</div>`;
+          }
+          html += `</div>`;
+        }
+
+        // Inline Slot Editor (Block or Assign Todo)
+        if (isEditing) {
+          html += `<div class="inline-editor">`;
+          if (ui.slotEditorMode === `assign` && unscheduledActive.length > 0) {
+            html += `<div class="form-row-2">`;
+            html += `<div class="field-group"><label class="field-label" for="slot-assign-select-` + s + `">Select unscheduled todo</label><select id="slot-assign-select-` + s + `" class="select">`;
+            for (var u = 0; u < unscheduledActive.length; u++) {
+              var ut = unscheduledActive[u];
+              html += `<option value="` + ut.id + `">` + escapeHtml(ut.title) + ` (` + ((ut.slotsCount || 1) * 30) + `m)</option>`;
+            }
+            html += `</select></div>`;
+            html += `<div style="display:flex; gap:var(--space-sm);">`;
+            html += `<button type="button" class="btn btn-primary btn-compact" onclick="assignSelectedTodoToSlot(` + s + `)">Schedule</button>`;
+            html += `<button type="button" class="btn btn-secondary btn-compact" onclick="closeSlotEditor()">Cancel</button>`;
+            html += `</div></div>`;
+          } else {
+            var curTitle = block ? block.title : ``;
+            var curCat = block ? block.category : `deep-work`;
+            var curRem = block && block.reminder ? block.reminder : { enabled: true, leadMinutes: state.reminderSettings.defaultLeadMinutes };
+
+            html += `<div style="display:flex; flex-wrap:wrap; gap:var(--space-xs); align-items:center;">`;
+            html += `<span class="label" style="margin-right:var(--space-xs);">Presets:</span>`;
+            html += `<button type="button" class="btn btn-secondary btn-compact" onclick="setSlotPresetTitle(` + s + `, 'Deep Work', 'deep-work')">Deep Work</button>`;
+            html += `<button type="button" class="btn btn-secondary btn-compact" onclick="setSlotPresetTitle(` + s + `, 'Team Sync', 'meeting')">Meeting</button>`;
+            html += `<button type="button" class="btn btn-secondary btn-compact" onclick="setSlotPresetTitle(` + s + `, 'Inbox & Admin', 'admin')">Admin</button>`;
+            html += `<button type="button" class="btn btn-secondary btn-compact" onclick="setSlotPresetTitle(` + s + `, 'Break / Walk', 'personal')">Break</button>`;
+            html += `</div>`;
+
+            html += `<div class="form-row-2">`;
+            html += `<div class="field-group"><label class="field-label" for="slot-title-` + s + `">Block label</label><input id="slot-title-` + s + `" class="input" type="text" placeholder="e.g., Focus Sprint" value="` + escapeHtml(curTitle) + `"></div>`;
+            html += `<div class="field-group"><label class="field-label" for="slot-cat-` + s + `">Category</label><select id="slot-cat-` + s + `" class="select">`;
+            var catKeys = Object.keys(CATEGORIES);
+            for (var c = 0; c < catKeys.length; c++) {
+              var ck = catKeys[c];
+              html += `<option value="` + ck + `"` + (curCat === ck ? ` selected` : ``) + `>` + CATEGORIES[ck].label + `</option>`;
+            }
+            html += `</select></div></div>`;
+
+            html += `<div class="form-row-3">`;
+            html += `<div class="field-group"><label class="field-label" for="slot-span-` + s + `">Block span</label><select id="slot-span-` + s + `" class="select">`;
+            html += `<option value="1">30 min (1 slot)</option>`;
+            if (!block) {
+              html += `<option value="2">60 min (2 slots)</option>`;
+              html += `<option value="3">90 min (3 slots)</option>`;
+              html += `<option value="4">120 min (4 slots)</option>`;
+            }
+            html += `</select></div>`;
+            html += `<div class="field-group"><label class="field-label" for="slot-lead-` + s + `">Reminder lead</label><select id="slot-lead-` + s + `" class="select">`;
+            for (var lo = 0; lo < LEAD_OPTIONS.length; lo++) {
+              var lOpt = LEAD_OPTIONS[lo];
+              html += `<option value="` + lOpt.value + `"` + (Number(curRem.leadMinutes) === lOpt.value ? ` selected` : ``) + `>` + lOpt.label + `</option>`;
+            }
+            html += `</select></div>`;
+            html += `<label class="checkbox-row"><input type="checkbox" id="slot-rem-` + s + `" class="checkbox-input"` + (curRem.enabled ? ` checked` : ``) + `><span>Remind</span></label>`;
+            html += `</div>`;
+
+            html += `<div style="display:flex; gap:var(--space-sm); flex-wrap:wrap;">`;
+            html += `<button type="button" class="btn btn-primary btn-compact" onclick="saveSlotBlock(` + s + `)">Save Block</button>`;
+            html += `<button type="button" class="btn btn-secondary btn-compact" onclick="closeSlotEditor()">Cancel</button>`;
+            html += `</div>`;
+          }
+          html += `</div>`;
+        }
+
+        html += `</div></div>`;
+      }
+
+      container.innerHTML = html;
+    }
+
+    // =========================================================================
+    // Initialization
+    // =========================================================================
+    async function initApp() {
+      await loadState();
+      initializeTimeConverter();
+      toggleNewTodoReminderInputs();
+      renderAll();
+
+      // Start 1-second reminder evaluation & live clock loop
+      evaluateReminders();
+      if (ui.clockTimer) clearInterval(ui.clockTimer);
+      ui.clockTimer = setInterval(evaluateReminders, 1000);
+
+      if (window.notebookAppApi && typeof window.notebookAppApi.notifyAppReady === `function`) {
+        window.notebookAppApi.notifyAppReady();
+      }
+    }
+
+    initApp();
+  </script>
+</body>
+</html>
