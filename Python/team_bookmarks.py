@@ -1,14 +1,14 @@
 #!/usr/bin/env python3
 """
-TeamBookmarker - Self-Hosted Windows Team Bookmark Manager
-Zero-dependency Python 3 web application for bookmarking URLs, Windows folders,
-local file paths, and UNC network shares, shareable across your local team network.
-Includes permission-gated import from Google Chrome and Microsoft Edge bookmarks
-and automatic merging of same-website links into a folder-like structure.
+Task Studio - Self-Hosted Brainstorming, Scheduling, and Team Bookmarks
+Zero-dependency Python 3 web application that brings the mind map, daily
+time-block/reminder planner, and shared team bookmark manager into one workspace.
+The bookmark manager supports URLs, Windows folders, local file paths, and UNC
+network shares, plus permission-gated browser imports and automatic grouping.
 
 Usage:
-    python team_bookmarks-v9.py
-    python team_bookmarks-v9.py --port 8080 --host 0.0.0.0
+    python team_bookmarks.py
+    python team_bookmarks.py --port 8080 --host 0.0.0.0
 """
 
 import argparse
@@ -1475,6 +1475,120 @@ HTML_PAGE = r"""<!DOCTYPE html>
 </html>
 """
 
+UNIFIED_APP_PAGE = r"""<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="theme-color" content="#172b3a">
+  <title>Task Studio — Think, Plan, Save</title>
+  <style>
+    * { box-sizing: border-box; }
+    html, body { margin: 0; min-height: 100%; font-family: "Segoe UI", Arial, sans-serif; color: #172b3a; background: #f3f6f7; }
+    .studio-header { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px; padding: 12px 20px; color: #f6f8fa; background: #172b3a; }
+    .studio-brand { display: flex; align-items: baseline; gap: 10px; }
+    .studio-brand h1 { margin: 0; font-size: 1.15rem; font-weight: 650; }
+    .studio-brand span { color: #b7c8d3; font-size: .85rem; }
+    .studio-nav { display: flex; flex-wrap: wrap; gap: 8px; }
+    .studio-nav button, .studio-alerts { border: 1px solid #536775; border-radius: 6px; padding: 8px 13px; color: #f6f8fa; background: transparent; font: inherit; cursor: pointer; }
+    .studio-nav button:hover, .studio-nav button[aria-current="page"], .studio-alerts:hover { color: #172b3a; background: #d6e5ec; border-color: #d6e5ec; }
+    .studio-frame { display: none; width: 100%; height: calc(100vh - 65px); min-height: 620px; border: 0; background: white; }
+    .studio-frame.is-active { display: block; }
+    @media (max-width: 640px) {
+      .studio-header { padding: 10px 12px; }
+      .studio-brand { width: 100%; }
+      .studio-frame { height: calc(100vh - 108px); min-height: 560px; }
+    }
+  </style>
+</head>
+<body>
+  <header class="studio-header">
+    <div class="studio-brand">
+      <h1>Task Studio</h1>
+      <span>Think it through. Plan the time. Keep your resources close.</span>
+    </div>
+    <nav class="studio-nav" aria-label="Workspace">
+      <button type="button" data-app="brainstorm" aria-current="page">Brainstorm</button>
+      <button type="button" data-app="planner">Time planner</button>
+      <button type="button" data-app="bookmarks">Team bookmarks</button>
+      <button type="button" id="desktop-alerts" class="studio-alerts">Enable desktop alerts</button>
+    </nav>
+  </header>
+  <iframe id="brainstorm-frame" class="studio-frame is-active" title="Brainstorm mind map" src="/brainstorm"></iframe>
+  <iframe id="planner-frame" class="studio-frame" title="Daily time planner" src="/planner"></iframe>
+  <iframe id="bookmarks-frame" class="studio-frame" title="Team bookmarks" src="/bookmarks"></iframe>
+  <script>
+    (function () {
+      const apps = ["brainstorm", "planner", "bookmarks"];
+      const buttons = Array.from(document.querySelectorAll(".studio-nav button[data-app]"));
+      const frames = Object.fromEntries(apps.map(function (app) {
+        return [app, document.getElementById(app + "-frame")];
+      }));
+
+      function showApp(app, updateHash) {
+        if (!apps.includes(app)) app = "brainstorm";
+        apps.forEach(function (name) {
+          frames[name].classList.toggle("is-active", name === app);
+        });
+        buttons.forEach(function (button) {
+          if (button.dataset.app === app) button.setAttribute("aria-current", "page");
+          else button.removeAttribute("aria-current");
+        });
+        try { localStorage.setItem("task-studio-active-app", app); } catch (_err) {}
+        if (updateHash && location.hash !== "#" + app) history.replaceState(null, "", "#" + app);
+      }
+
+      function sendNotificationPermission() {
+        if (frames.planner.contentWindow) {
+          frames.planner.contentWindow.postMessage({
+            type: "planner-notification-permission",
+            permission: typeof Notification === "undefined" ? "unavailable" : Notification.permission
+          }, location.origin);
+        }
+      }
+
+      buttons.forEach(function (button) {
+        button.addEventListener("click", function () { showApp(button.dataset.app, true); });
+      });
+      frames.planner.addEventListener("load", sendNotificationPermission);
+      document.getElementById("desktop-alerts").addEventListener("click", function () {
+        const button = this;
+        if (typeof Notification === "undefined") {
+          button.textContent = "Desktop alerts unavailable";
+          return;
+        }
+        Notification.requestPermission().then(function (permission) {
+          button.textContent = permission === "granted" ? "Desktop alerts enabled" : "Desktop alerts not enabled";
+          sendNotificationPermission();
+        }).catch(function () {
+          button.textContent = "Could not enable alerts";
+        });
+      });
+      window.addEventListener("hashchange", function () {
+        showApp(location.hash.slice(1), false);
+      });
+      window.addEventListener("message", function (event) {
+        if (event.origin !== location.origin || !event.data) return;
+        if (event.source === frames.brainstorm.contentWindow && event.data.type === "brainstorm-task") {
+          showApp("planner", true);
+          frames.planner.contentWindow.postMessage(event.data, location.origin);
+        } else if (event.source === frames.planner.contentWindow && event.data.type === "planner-show-notification" &&
+                   typeof Notification !== "undefined" && Notification.permission === "granted") {
+          new Notification(String(event.data.title || "Task reminder"), { body: String(event.data.body || "") });
+        }
+      });
+
+      let initialApp = location.hash.slice(1);
+      if (!apps.includes(initialApp)) {
+        try { initialApp = localStorage.getItem("task-studio-active-app") || "brainstorm"; } catch (_err) { initialApp = "brainstorm"; }
+      }
+      showApp(initialApp, false);
+    })();
+  </script>
+</body>
+</html>
+"""
+
 
 class BookmarkHandler(BaseHTTPRequestHandler):
     db_path = DB_PATH
@@ -1519,7 +1633,33 @@ class BookmarkHandler(BaseHTTPRequestHandler):
     def do_GET(self):
         parsed = urlparse(self.path)
         if parsed.path == "/":
-            body = HTML_PAGE.encode("utf-8")
+            body = UNIFIED_APP_PAGE.encode("utf-8")
+            self.send_response(HTTPStatus.OK)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
+
+        page_paths = {
+            "/brainstorm": "Todo_Brainstorming_Mind_Map.html",
+            "/planner": "Todo_Min_Time_Blocker_with_Reminders.html",
+            "/bookmarks": None,
+            "/Todo_Brainstorming_Mind_Map.html": "Todo_Brainstorming_Mind_Map.html",
+            "/Todo_Min_Time_Blocker_with_Reminders.html": "Todo_Min_Time_Blocker_with_Reminders.html",
+        }
+        if parsed.path in page_paths:
+            page_name = page_paths[parsed.path]
+            if page_name is None:
+                body = HTML_PAGE.encode("utf-8")
+            else:
+                page_path = os.path.join(APP_DIR, page_name)
+                try:
+                    with open(page_path, "r", encoding="utf-8") as page_file:
+                        body = page_file.read().encode("utf-8")
+                except OSError as exc:
+                    self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": f"Could not load {page_name}: {exc}"})
+                    return
             self.send_response(HTTPStatus.OK)
             self.send_header("Content-Type", "text/html; charset=utf-8")
             self.send_header("Content-Length", str(len(body)))
@@ -1838,7 +1978,7 @@ def run_server(host: str = "0.0.0.0", port: int = 8080, open_browser: bool = Tru
 
     server = ThreadingHTTPServer((host, port), BookmarkHandler)
     print("=" * 60)
-    print("TeamBookmarker is running!")
+    print("Task Studio is running!")
     print(f"  Local URL : http://localhost:{port}")
     print(f"  Team Link : {share_url}")
     print(f"  Hostname  : http://{socket.gethostname()}:{port}")
@@ -1858,7 +1998,7 @@ def run_server(host: str = "0.0.0.0", port: int = 8080, open_browser: bool = Tru
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="Self-hosted Windows Team Bookmark Manager")
+    parser = argparse.ArgumentParser(description="Unified self-hosted brainstorming, planner, and team bookmarks workspace")
     parser.add_argument("--host", default="0.0.0.0", help="Host interface to bind (default: 0.0.0.0)")
     parser.add_argument("--port", type=int, default=8080, help="Port to listen on (default: 8080)")
     parser.add_argument("--no-browser", action="store_true", help="Do not auto-open browser on startup")
