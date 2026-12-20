@@ -902,6 +902,20 @@ UNIFIED_APP_PAGE = r"""<!DOCTYPE html>
     .bt-card-pinned { background: linear-gradient(0deg, var(--amber-soft), var(--amber-soft)), var(--surface); }
     .bt-card-head { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 8px; }
     .bt-metrics { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; font-family: var(--font-mono); font-size: 0.75rem; }
+    .pl-log-list { display: grid; gap: 8px; max-height: 280px; overflow-y: auto; }
+    .pl-log-item {
+      border: 1px solid var(--border);
+      border-left: 3px solid var(--accent);
+      border-radius: 8px;
+      padding: 9px 11px;
+      background: var(--bg);
+      display: grid;
+      gap: 4px;
+      font-size: 0.82rem;
+    }
+    .pl-log-item-head { display: flex; justify-content: space-between; align-items: center; gap: 6px; flex-wrap: wrap; }
+    .pl-log-next { font-size: 0.78rem; color: var(--text-secondary); background: var(--surface-alt); border-radius: 5px; padding: 4px 7px; }
+    .pl-todo-latest { font-size: 0.74rem; color: var(--text-secondary); background: var(--surface-alt); border-left: 2px solid var(--accent); padding: 4px 7px; border-radius: 4px; }
     .bt-issue-box {
       background: var(--red-soft);
       border: 1px solid rgba(197, 34, 31, 0.25);
@@ -1494,6 +1508,7 @@ UNIFIED_APP_PAGE = r"""<!DOCTYPE html>
     .slot-row.is-cat-personal .slot-body { background: var(--green-soft); border-left: 3px solid var(--green); }
     .slot-row.is-cat-buffer .slot-body { background: var(--surface-alt); border-left: 3px solid var(--muted); }
     .slot-line { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 6px; }
+    .slot-line + .slot-line { margin-top: 5px; padding-top: 5px; border-top: 1px dashed var(--line); }
     .slot-title-wrap { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; font-weight: 600; font-size: 0.85rem; }
     .slot-inline-edit {
       background: var(--surface);
@@ -1720,6 +1735,7 @@ UNIFIED_APP_PAGE = r"""<!DOCTYPE html>
               <button type="button" class="btn btn-sm" onclick="mmToggleDone()">Done <span class="kbd">Space</span></button>
               <button type="button" class="btn btn-sm" onclick="mmToggleFinalize()" title="Mark task finalized before sending to planner">Finalize</button>
               <button type="button" class="btn btn-success btn-sm" onclick="mmSendSelectedToPlanner()">Send → Planner</button>
+              <button type="button" class="btn btn-primary btn-sm" onclick="mmOpenAiPrompt()" title="Generate a structured AI prompt from your mind map to paste into Gemini">AI Prompt</button>
               <button type="button" class="btn btn-sm" id="mm-undo-btn" onclick="mmUndo()" disabled title="Ctrl+Z">↶</button>
               <button type="button" class="btn btn-sm" id="mm-redo-btn" onclick="mmRedo()" disabled title="Ctrl+Y">↷</button>
             </div>
@@ -1829,6 +1845,7 @@ UNIFIED_APP_PAGE = r"""<!DOCTYPE html>
             <div style="display:flex; flex-wrap:wrap; gap:5px;">
               <button type="button" class="btn btn-sm" id="mm-insp-final-btn" onclick="mmToggleFinalize()">Mark Finalized</button>
               <button type="button" class="btn btn-success btn-sm" onclick="mmSendSelectedToPlanner()">Send → Planner</button>
+              <button type="button" class="btn btn-primary btn-sm" onclick="mmOpenAiPrompt('selected')">AI Prompt</button>
               <button type="button" class="btn btn-sm" onclick="mmMoveSibling(-1)" id="mm-insp-up">↑</button>
               <button type="button" class="btn btn-sm" onclick="mmMoveSibling(1)" id="mm-insp-down">↓</button>
               <button type="button" class="btn btn-danger btn-sm" id="mm-insp-del" onclick="mmDeleteSelected()">Delete</button>
@@ -1864,6 +1881,10 @@ UNIFIED_APP_PAGE = r"""<!DOCTYPE html>
             <button type="button" class="btn btn-sm" id="dg-undo-btn" onclick="dgUndo()" disabled title="Undo (Ctrl+Z)">↶</button>
             <button type="button" class="btn btn-sm" id="dg-redo-btn" onclick="dgRedo()" disabled title="Redo (Ctrl+Y)">↷</button>
             <button type="button" class="btn btn-danger btn-sm" onclick="dgRemoveSelected()" title="Delete selected (Del)">Delete</button>
+            <button type="button" class="btn btn-sm" onclick="dgExportJson()" title="Save design diagram as JSON with custom filename">Save .json</button>
+            <button type="button" class="btn btn-sm" onclick="dgExportMermaid()" title="Save Mermaid flowchart with custom filename">Export .mmd</button>
+            <button type="button" class="btn btn-sm" onclick="document.getElementById('dg-import-json').click()" title="Open saved diagram JSON">Open</button>
+            <input type="file" id="dg-import-json" accept=".json" hidden onchange="dgImportJson(this)" />
           </div>
         </div>
 
@@ -2337,6 +2358,108 @@ UNIFIED_APP_PAGE = r"""<!DOCTYPE html>
     </form>
   </dialog>
 
+  <!-- Mind Map AI Prompt Builder Modal -->
+  <dialog id="mm-ai-modal" style="width:min(680px, 94vw);">
+    <h2>AI Prompt from Mind Map</h2>
+    <div style="display:grid; gap:10px;">
+      <div class="row-2">
+        <div class="field">
+          <label class="field-label" for="mm-ai-scope">Include</label>
+          <select id="mm-ai-scope" class="select" onchange="mmRefreshAiPrompt()">
+            <option value="all">Entire mind map</option>
+            <option value="selected">Selected branch only</option>
+          </select>
+        </div>
+        <div class="field">
+          <label class="field-label" for="mm-ai-mode">Goal</label>
+          <select id="mm-ai-mode" class="select" onchange="mmRefreshAiPrompt()">
+            <option value="research">Deep Research &amp; Facts</option>
+            <option value="plan">Action Plan &amp; Next Steps</option>
+            <option value="critique">Critique &amp; Find Gaps</option>
+            <option value="expand">Expand Ideas &amp; Subtopics</option>
+          </select>
+        </div>
+      </div>
+      <div class="field">
+        <label class="field-label" for="mm-ai-focus">Extra Focus / Constraints (optional)</label>
+        <input id="mm-ai-focus" class="input" placeholder="e.g., focus on costs, risks, timeline, or India-specific rules…" oninput="mmRefreshAiPrompt()" />
+      </div>
+      <div class="field">
+        <label class="field-label" for="mm-ai-output">Ready-to-Paste Prompt</label>
+        <textarea id="mm-ai-output" class="textarea" rows="13" style="font-family:var(--font-mono); font-size:0.78rem; line-height:1.45;"></textarea>
+      </div>
+      <div class="modal-actions" style="justify-content:space-between; flex-wrap:wrap; gap:8px;">
+        <a href="https://gemini.google.com/app" target="_blank" rel="noopener" class="btn" style="text-decoration:none;">Open Gemini ↗</a>
+        <div style="display:flex; gap:8px;">
+          <button type="button" class="btn" onclick="document.getElementById('mm-ai-modal').close()">Close</button>
+          <button type="button" class="btn btn-primary" onclick="mmCopyAiPrompt()">Copy Prompt</button>
+        </div>
+      </div>
+    </div>
+  </dialog>
+
+  <!-- Task Execution Log & Reschedule Modal -->
+  <dialog id="pl-log-modal" class="wide">
+    <h2 id="pl-log-modal-title">Execution Log</h2>
+    <div id="pl-log-meta" style="font-size:0.8rem; color:var(--muted); margin-top:-6px; margin-bottom:10px;"></div>
+    <form onsubmit="plSaveLog(event)" style="display:grid; gap:10px; background:var(--surface-alt); border:1px solid var(--border-subtle); border-radius:9px; padding:12px; margin-bottom:12px;">
+      <input type="hidden" id="pl-log-todo-id" />
+      <div class="row-2">
+        <div class="field">
+          <label class="field-label" for="pl-log-date">Execution Date *</label>
+          <input id="pl-log-date" type="date" class="input" required />
+        </div>
+        <div class="field">
+          <label class="field-label" for="pl-log-time">Execution Time *</label>
+          <input id="pl-log-time" type="time" class="input" required />
+        </div>
+      </div>
+      <div class="field">
+        <label class="field-label" for="pl-log-done">What Was Done / Outcome *</label>
+        <textarea id="pl-log-done" class="textarea" rows="3" required placeholder="Summarize progress, findings, blockers, or execution outcome…"></textarea>
+      </div>
+      <div class="field">
+        <label class="field-label" for="pl-log-next">Next Action Item</label>
+        <textarea id="pl-log-next" class="textarea" rows="2" placeholder="What needs to happen in the next session?"></textarea>
+      </div>
+      <div class="row-3">
+        <div class="field">
+          <label class="field-label" for="pl-log-next-date">Next Action Date</label>
+          <input id="pl-log-next-date" type="date" class="input" onchange="document.getElementById('pl-log-reschedule').checked = !!this.value;" />
+        </div>
+        <div class="field">
+          <label class="field-label" for="pl-log-next-slot">Next Start Slot (30m)</label>
+          <select id="pl-log-next-slot" class="select"></select>
+        </div>
+        <div class="field">
+          <label class="field-label" for="pl-log-next-dur">Next Duration</label>
+          <select id="pl-log-next-dur" class="select"></select>
+        </div>
+      </div>
+      <div style="display:flex; flex-wrap:wrap; gap:14px; align-items:center; justify-content:space-between;">
+        <div style="display:flex; flex-wrap:wrap; gap:14px; align-items:center;">
+          <label style="display:inline-flex; align-items:center; gap:6px; font-size:0.82rem; cursor:pointer;">
+            <input type="checkbox" id="pl-log-reschedule" /> Reschedule task on next action date
+          </label>
+          <label style="display:inline-flex; align-items:center; gap:6px; font-size:0.82rem; cursor:pointer;">
+            <input type="checkbox" id="pl-log-mark-done" /> Mark task Completed
+          </label>
+        </div>
+        <button type="submit" class="btn btn-primary btn-sm">Save Log Entry</button>
+      </div>
+    </form>
+
+    <div class="sec-head" style="margin-bottom:6px;">
+      <strong style="font-size:0.88rem;">Execution History (Date &amp; Timewise)</strong>
+      <span class="pill" id="pl-log-count-pill">0 entries</span>
+    </div>
+    <div id="pl-log-history" class="pl-log-list"></div>
+
+    <div class="modal-actions">
+      <button type="button" class="btn" onclick="document.getElementById('pl-log-modal').close()">Close</button>
+    </div>
+  </dialog>
+
   <!-- Add / Edit Batch Modal -->
   <dialog id="bt-modal">
     <h2 id="bt-modal-title">Add Batch</h2>
@@ -2539,6 +2662,32 @@ UNIFIED_APP_PAGE = r"""<!DOCTYPE html>
         const [y, m, d] = dateStr.split('-').map(Number);
         return new Date(y, m - 1, d).toLocaleDateString('en-US', { weekday: 'short', month: 'short', day: 'numeric', year: 'numeric' });
       }
+      function formatSlot12(s) {
+        const total = Math.max(0, Math.min(48, s)) * 30;
+        let h = Math.floor(total / 60) % 24;
+        const m = total % 60;
+        const ap = h >= 12 ? 'PM' : 'AM';
+        h = h % 12 || 12;
+        return `${h}:${String(m).padStart(2, '0')} ${ap}`;
+      }
+      function shortDateLabel(dateStr) {
+        const [y, m, d] = dateStr.split('-').map(Number);
+        const opts = y === new Date().getFullYear()
+          ? { month: 'short', day: 'numeric' }
+          : { month: 'short', day: 'numeric', year: 'numeric' };
+        return new Date(y, m - 1, d).toLocaleDateString('en-US', opts);
+      }
+      function formatPlannerBadge(t) {
+        if (!t || !t.scheduledDate) return { text: 'In Planner', tip: 'Sent to Time Planner (unscheduled)' };
+        const startStr = formatSlot12(t.scheduledStartSlot);
+        const endSlot = Math.min(48, (t.scheduledStartSlot || 0) + (t.slotsCount || 1));
+        const endStr = endSlot === 48 ? '12:00 AM' : formatSlot12(endSlot);
+        const dateShort = shortDateLabel(t.scheduledDate);
+        return {
+          text: `${dateShort}, ${startStr}`,
+          tip: `Scheduled: ${friendlyDate(t.scheduledDate)} • ${startStr}–${endStr}`
+        };
+      }
       function inferType(target, explicit = '') {
         if (explicit === 'link' || explicit === 'folder' || explicit === 'file') return explicit;
         const t = (target || '').trim();
@@ -2712,6 +2861,7 @@ UNIFIED_APP_PAGE = r"""<!DOCTYPE html>
         ws.map = snap.map;
         mmSelId = snap.sel && ws.map.nodes[snap.sel] ? snap.sel : ws.map.rootId;
         mmEditId = null;
+        syncAllPlannerFromMap();
         document.getElementById('mm-undo-btn').disabled = !mmUndoStack.length;
         document.getElementById('mm-redo-btn').disabled = false;
         mmRenderAll(); saveWs();
@@ -2723,12 +2873,35 @@ UNIFIED_APP_PAGE = r"""<!DOCTYPE html>
         ws.map = snap.map;
         mmSelId = snap.sel && ws.map.nodes[snap.sel] ? snap.sel : ws.map.rootId;
         mmEditId = null;
+        syncAllPlannerFromMap();
         document.getElementById('mm-undo-btn').disabled = false;
         document.getElementById('mm-redo-btn').disabled = !mmRedoStack.length;
         mmRenderAll(); saveWs();
       };
 
       function mmNode(id) { return ws.map.nodes[id] || null; }
+      function syncPlannerFromNode(n) {
+        if (!n) return false;
+        let changed = false;
+        ws.planner.todos.forEach(t => {
+          if (t.sourceNodeId === n.id) {
+            const wantDone = n.kind === 'todo' ? !!n.done : false;
+            if (t.done !== wantDone) { t.done = wantDone; changed = true; }
+            if (n.title && t.title !== n.title) { t.title = n.title; changed = true; }
+          }
+        });
+        return changed;
+      }
+      function syncAllPlannerFromMap() {
+        ws.planner.todos.forEach(t => {
+          if (!t.sourceNodeId) return;
+          const n = ws.map.nodes[t.sourceNodeId];
+          if (n) {
+            t.done = n.kind === 'todo' ? !!n.done : false;
+            if (n.title) t.title = n.title;
+          }
+        });
+      }
       function mmDepth(id) {
         let d = 0, c = mmNode(id);
         while (c && c.parentId && d < 50) { d++; c = mmNode(c.parentId); }
@@ -2769,9 +2942,11 @@ UNIFIED_APP_PAGE = r"""<!DOCTYPE html>
         const title = node.title || 'Untitled';
         const autoW = Math.max(depth === 0 ? 170 : 136, Math.min(depth === 0 ? 320 : 280, (depth === 0 ? 95 : 74) + Math.min(title.length, 32) * 7.2));
         const lines = Math.max(1, Math.ceil(title.length / 26));
-        const hasBadges = node.finalized || ws.planner.todos.some(t => t.sourceNodeId === node.id) || (node.children.length > 0 && mmSubtreeStats(node.id).total > 0);
-        const autoH = (depth === 0 ? 52 : 42) + (lines - 1) * 18 + (hasBadges ? 16 : 0);
-        const w = Number(node.customWidth) > 0 ? Math.max(110, Math.min(700, Number(node.customWidth))) : Math.round(autoW);
+        const linkedTask = ws.planner.todos.find(t => t.sourceNodeId === node.id);
+        const hasBadges = node.finalized || !!linkedTask || (node.children.length > 0 && mmSubtreeStats(node.id).total > 0);
+        const badgeMinW = linkedTask && linkedTask.scheduledDate ? 186 : 0;
+        const autoH = (depth === 0 ? 52 : 42) + (lines - 1) * 18 + (hasBadges ? 18 : 0);
+        const w = Number(node.customWidth) > 0 ? Math.max(110, Math.min(700, Number(node.customWidth))) : Math.round(Math.max(autoW, badgeMinW));
         const h = Number(node.customHeight) > 0 ? Math.max(38, Math.min(420, Number(node.customHeight))) : Math.round(autoH);
         return { w, h };
       }
@@ -2893,12 +3068,18 @@ UNIFIED_APP_PAGE = r"""<!DOCTYPE html>
             ta.onmousedown = e => e.stopPropagation();
             ta.onclick = e => e.stopPropagation();
             ta.onkeydown = e => {
-              if (e.key === 'Escape') { e.preventDefault(); mmEditId = null; mmRenderAll(); }
-              else if (e.key === 'Enter' && !e.shiftKey) {
+              e.stopPropagation();
+              if (e.key === 'Escape') {
+                e.preventDefault();
+                mmEditId = null;
+                mmRenderAll();
+                document.getElementById('mm-viewport')?.focus();
+              } else if (e.key === 'Enter' && !e.shiftKey) {
                 e.preventDefault();
                 mmApplyTitle(id, ta.value.trim() || n.title);
                 mmEditId = null;
                 mmRenderAll();
+                document.getElementById('mm-viewport')?.focus();
               } else if (e.key === 'Tab' && !e.shiftKey) {
                 e.preventDefault();
                 mmApplyTitle(id, ta.value.trim() || n.title);
@@ -2955,8 +3136,8 @@ UNIFIED_APP_PAGE = r"""<!DOCTYPE html>
               badges.innerHTML += `<span class="mm-badge mm-badge-final">Finalized</span>`;
             }
             if (plannerTask) {
-              const lbl = plannerTask.scheduledDate ? `In Planner ${slotTime(plannerTask.scheduledStartSlot)}` : 'In Planner';
-              badges.innerHTML += `<span class="mm-badge mm-badge-sent">✓ ${esc(lbl)}</span>`;
+              const b = formatPlannerBadge(plannerTask);
+              badges.innerHTML += `<span class="mm-badge mm-badge-sent" title="${esc(b.tip)}">✓ ${esc(b.text)}</span>`;
             }
             el.appendChild(badges);
 
@@ -3003,6 +3184,8 @@ UNIFIED_APP_PAGE = r"""<!DOCTYPE html>
                 { label: n.done ? 'Mark Open' : 'Mark Done', hint: 'Space', action: () => mmToggleDone(id) },
                 { label: n.finalized ? 'Unfinalize Task' : 'Mark Finalized', action: () => mmToggleFinalize() },
                 { label: sent ? 'Open in Planner' : 'Send → Planner', action: () => mmSendTaskById(id, true) },
+                { label: 'Generate AI Prompt…', action: () => { mmSelId = id; mmOpenAiPrompt('selected'); } },
+                ...(sent ? [{ label: `Execution Log (${(sent.logs || []).length})…`, action: () => plOpenLogModal(sent.id) }] : []),
                 { sep: true },
                 { label: 'Auto Size Box', action: () => mmResetSelectedSize() },
                 { label: 'Delete Box', hint: 'Del', danger: true, disabled: isRoot, action: () => mmDeleteSelected() }
@@ -3141,6 +3324,7 @@ UNIFIED_APP_PAGE = r"""<!DOCTYPE html>
         if (!n || !val || n.title === val) return;
         mmPushUndo();
         n.title = val;
+        syncPlannerFromNode(n);
         saveWs();
       }
       window.mmSelect = function (id, center) {
@@ -3195,6 +3379,7 @@ UNIFIED_APP_PAGE = r"""<!DOCTYPE html>
         mmPushUndo();
         n.kind = n.kind === 'todo' ? 'idea' : 'todo';
         if (n.kind === 'idea') { n.done = false; n.finalized = false; }
+        syncPlannerFromNode(n);
         mmRenderAll(); saveWs();
       };
       window.mmToggleDone = function (id) {
@@ -3202,7 +3387,9 @@ UNIFIED_APP_PAGE = r"""<!DOCTYPE html>
         mmPushUndo();
         n.kind = 'todo';
         n.done = !n.done;
+        const synced = syncPlannerFromNode(n);
         mmRenderAll(); saveWs();
+        if (synced) showToast(n.done ? 'Task completed (synced with Time Planner)' : 'Task reopened (synced with Time Planner)');
       };
       window.mmToggleFinalize = function () {
         const n = mmNode(mmSelId); if (!n) return;
@@ -3238,6 +3425,7 @@ UNIFIED_APP_PAGE = r"""<!DOCTYPE html>
           ws.planner.todos.unshift(existing);
         } else {
           existing.title = n.title;
+          existing.done = n.kind === 'todo' ? !!n.done : false;
         }
         saveWs();
         updateNavCounts();
@@ -3296,8 +3484,8 @@ UNIFIED_APP_PAGE = r"""<!DOCTYPE html>
         [p.children[i], p.children[j]] = [p.children[j], p.children[i]];
         mmRenderAll(); saveWs();
       };
-      window.mmInspUpdateTitle = function (val) { const n = mmNode(mmSelId); if (n) { n.title = val || 'Untitled'; mmRenderCanvas(); mmRenderSidebar(); saveWs(); } };
-      window.mmInspUpdateKind = function (val) { const n = mmNode(mmSelId); if (n) { n.kind = val; if (val === 'idea') { n.done = false; n.finalized = false; } mmRenderAll(); saveWs(); } };
+      window.mmInspUpdateTitle = function (val) { const n = mmNode(mmSelId); if (n) { n.title = val || 'Untitled'; syncPlannerFromNode(n); mmRenderCanvas(); mmRenderSidebar(); saveWs(); } };
+      window.mmInspUpdateKind = function (val) { const n = mmNode(mmSelId); if (n) { n.kind = val; if (val === 'idea') { n.done = false; n.finalized = false; } syncPlannerFromNode(n); mmRenderAll(); saveWs(); } };
       window.mmInspUpdatePrio = function (val) { const n = mmNode(mmSelId); if (n) { n.priority = val; mmRenderAll(); saveWs(); } };
       window.mmInspUpdateNotes = function (val) { const n = mmNode(mmSelId); if (n) { n.notes = val; saveWs(); } };
       window.mmInspUpdateSize = function () {
@@ -3441,49 +3629,189 @@ UNIFIED_APP_PAGE = r"""<!DOCTYPE html>
         sel.value = ''; mmSelId = ws.map.rootId; mmEditId = null;
         mmRenderAll(); mmFitView(); saveWs();
       };
-      window.mmExportMd = function () {
+      function slugFileName(raw, fallback) {
+        const s = String(raw || '').trim().toLowerCase().replace(/[^a-z0-9-_ ]+/g, '').replace(/\s+/g, '-').replace(/-+/g, '-').replace(/^-|-$/g, '');
+        return s || fallback;
+      }
+      function promptSaveFileName(label, defaultBase, ext) {
+        const raw = window.prompt(label, `${defaultBase}${ext}`);
+        if (raw === null) return null;
+        let name = raw.trim().replace(/[<>:"/\\|?*]+/g, '-').replace(/\s+/g, ' ');
+        if (!name) name = defaultBase;
+        if (!name.toLowerCase().endsWith(ext.toLowerCase())) name += ext;
+        return name;
+      }
+      function mmSerializeOutlineForAi(rootId) {
         const lines = [];
         const walk = (id, d) => {
           const n = mmNode(id); if (!n) return;
-          if (d === 0) lines.push(`# ${n.title}\n`);
-          else lines.push(`${'  '.repeat(d - 1)}- ${n.kind === 'todo' ? (n.done ? '[x] ' : '[ ] ') : ''}${n.title}${n.priority !== 'none' ? ` [${n.priority}]` : ''}`);
+          const indent = '  '.repeat(d);
+          const parts = [];
+          if (n.kind === 'todo') parts.push(n.done ? '[Done]' : '[Task]');
+          if (n.priority && n.priority !== 'none') parts.push(`priority:${n.priority}`);
+          if (n.finalized) parts.push('finalized');
+          const pt = ws.planner.todos.find(t => t.sourceNodeId === n.id);
+          if (pt && pt.scheduledDate) {
+            const b = formatPlannerBadge(pt);
+            parts.push(`scheduled:${b.text}`);
+          }
+          const tag = parts.length ? ` (${parts.join(', ')})` : '';
+          lines.push(`${indent}${d === 0 ? '' : '- '}${n.title}${tag}`);
+          if (n.notes && n.notes.trim()) {
+            lines.push(`${indent}  Notes: ${n.notes.trim().replace(/\s+/g, ' ')}`);
+          }
+          n.children.forEach(cid => walk(cid, d + 1));
+        };
+        walk(rootId, 0);
+        return lines.join('\n');
+      }
+      window.mmRefreshAiPrompt = function () {
+        const scope = document.getElementById('mm-ai-scope')?.value || 'all';
+        const mode = document.getElementById('mm-ai-mode')?.value || 'research';
+        const focus = (document.getElementById('mm-ai-focus')?.value || '').trim();
+        const startId = (scope === 'selected' && mmSelId && mmNode(mmSelId)) ? mmSelId : ws.map.rootId;
+        const startNode = mmNode(startId);
+        if (!startNode) return;
+        const crumb = startId !== ws.map.rootId ? mmBreadcrumb(startId) : '';
+        const outline = mmSerializeOutlineForAi(startId);
+
+        const modeInstructions = {
+          research: [
+            '1. Give concrete, verified facts, key benchmarks, and practical specifics for each major branch.',
+            '2. Highlight important trade-offs, hidden risks, or constraints I have not listed yet.',
+            '3. Separate established facts from assumptions or estimates that need verification.'
+          ].join('\n'),
+          plan: [
+            '1. Convert this brainstorm into a prioritized, step-by-step execution plan.',
+            '2. Suggest realistic duration estimates (in 30-min increments), sequencing, and dependencies.',
+            '3. Call out the top 3 quick wins to schedule first and any blockers to resolve early.'
+          ].join('\n'),
+          critique: [
+            '1. Act as a sharp, pragmatic reviewer—challenge weak assumptions and vague tasks.',
+            '2. Identify missing questions, blind spots, edge cases, and failure modes.',
+            '3. Recommend what to cut, simplify, or clarify before executing.'
+          ].join('\n'),
+          expand: [
+            '1. Suggest concrete subtopics, options, and actionable tasks to add under each branch.',
+            '2. Keep suggestions specific and non-generic, formatted as a concise indented Markdown outline I can import back into my mind map.',
+            '3. Mark actionable items with `- [ ]` checkboxes.'
+          ].join('\n')
+        };
+
+        const promptParts = [
+          `I'm brainstorming the following topic in my mind map and want precise, actionable guidance.`,
+          crumb ? `Context path: ${crumb} › ${startNode.title}` : `Topic: ${startNode.title}`,
+          '',
+          'Mind map outline:',
+          outline,
+          ''
+        ];
+        if (focus) {
+          promptParts.push(`Specific focus / constraints: ${focus}`, '');
+        }
+        promptParts.push(
+          'Please:',
+          modeInstructions[mode] || modeInstructions.research,
+          '',
+          'Keep your response structured, concrete, and concise—skip generic filler. If a critical detail is missing that would change your recommendation, ask up to 3 focused questions at the end.'
+        );
+        document.getElementById('mm-ai-output').value = promptParts.join('\n');
+      };
+      window.mmOpenAiPrompt = function (defaultScope) {
+        const dlg = document.getElementById('mm-ai-modal');
+        if (!dlg) return;
+        const scope = defaultScope || (mmSelId && mmSelId !== ws.map.rootId ? 'selected' : 'all');
+        document.getElementById('mm-ai-scope').value = scope;
+        mmRefreshAiPrompt();
+        dlg.showModal();
+      };
+      window.mmCopyAiPrompt = function () {
+        const txt = document.getElementById('mm-ai-output')?.value || '';
+        if (!txt.trim()) return;
+        copyText(txt, 'AI prompt copied — paste into Gemini!');
+      };
+
+      window.mmExportMd = function () {
+        const root = mmNode(ws.map.rootId);
+        const fname = promptSaveFileName('Save mind map as (.md):', slugFileName(root?.title, 'mindmap'), '.md');
+        if (!fname) return;
+        const lines = [];
+        const walk = (id, d) => {
+          const n = mmNode(id); if (!n) return;
+          const meta = ` <!-- mm:id=${n.id}${n.finalized ? '|final=1' : ''} -->`;
+          if (d === 0) lines.push(`# ${n.title}${meta}\n`);
+          else lines.push(`${'  '.repeat(d - 1)}- ${n.kind === 'todo' ? (n.done ? '[x] ' : '[ ] ') : ''}${n.title}${n.priority !== 'none' ? ` [${n.priority}]` : ''}${meta}`);
           n.children.forEach(c => walk(c, d + 1));
         };
         walk(ws.map.rootId, 0);
         const a = document.createElement('a');
         a.href = URL.createObjectURL(new Blob([lines.join('\n')], { type: 'text/markdown' }));
-        a.download = 'mindmap.md';
+        a.download = fname;
         a.click();
+        showToast(`Saved "${fname}"`);
       };
+      function relinkMapWithPlanner(nodes) {
+        let linked = 0;
+        const byTitle = new Map();
+        for (const n of Object.values(nodes)) {
+          const key = String(n.title || '').trim().toLowerCase();
+          if (key && !byTitle.has(key)) byTitle.set(key, n);
+        }
+        for (const t of ws.planner.todos) {
+          let target = (t.sourceNodeId && nodes[t.sourceNodeId]) ? nodes[t.sourceNodeId] : null;
+          if (!target && t.title) {
+            const key = String(t.title).trim().toLowerCase();
+            target = byTitle.get(key) || null;
+          }
+          if (target) {
+            t.sourceNodeId = target.id;
+            target.kind = 'todo';
+            target.done = !!t.done;
+            target.finalized = true;
+            linked++;
+          }
+        }
+        return linked;
+      }
       window.mmImportMd = async function (input) {
         const file = input.files?.[0]; if (!file) return;
         const text = await file.text();
         const lines = text.replace(/\r\n?/g, '\n').split('\n').filter(l => l.trim());
         if (!lines.length) return;
-        const rootId = uid('n'), nodes = {};
-        const rootTitle = lines[0].replace(/^#+\s*/, '').trim() || 'Imported Map';
-        nodes[rootId] = { id: rootId, parentId: null, title: rootTitle, kind: 'idea', done: false, finalized: false, priority: 'none', notes: '', collapsed: false, children: [] };
+        const extractMeta = (s) => {
+          const mm = s.match(/\s*<!--\s*mm:id=([a-zA-Z0-9_-]+)(?:\|final=(1))?\s*-->\s*$/);
+          return mm ? { clean: s.slice(0, mm.index).trim(), id: mm[1], finalized: mm[2] === '1' } : { clean: s.trim(), id: null, finalized: false };
+        };
+        const nodes = {};
+        const rMeta = extractMeta(lines[0].replace(/^#+\s*/, ''));
+        const rootId = (rMeta.id && !nodes[rMeta.id]) ? rMeta.id : uid('n');
+        const rootTitle = rMeta.clean || 'Imported Map';
+        nodes[rootId] = { id: rootId, parentId: null, title: rootTitle, kind: 'idea', done: false, finalized: rMeta.finalized, priority: 'none', notes: '', collapsed: false, children: [] };
         const stack = { 0: rootId };
         for (let i = 1; i < lines.length; i++) {
           const m = lines[i].match(/^(\s*)(?:[-*+]|\d+\.)\s+(.*)$/);
           if (!m) continue;
           const depth = Math.floor(m[1].length / 2) + 1;
-          let txt = m[2].trim(), kind = 'idea', done = false;
+          const meta = extractMeta(m[2]);
+          let txt = meta.clean, kind = 'idea', done = false, priority = 'none';
           const cb = txt.match(/^\[([ xX])\]\s+(.*)$/);
           if (cb) { kind = 'todo'; done = cb[1].toLowerCase() === 'x'; txt = cb[2]; }
+          const pm = txt.match(/\s+\[(high|medium|low)\]$/i);
+          if (pm) { priority = pm[1].toLowerCase(); txt = txt.slice(0, pm.index).trim(); }
           let pd = depth - 1;
           while (pd > 0 && !stack[pd]) pd--;
           const pid = stack[pd] || rootId;
-          const id = uid('n');
-          nodes[id] = { id, parentId: pid, title: txt, kind, done, finalized: false, priority: 'none', notes: '', collapsed: false, children: [] };
+          const id = (meta.id && !nodes[meta.id]) ? meta.id : uid('n');
+          nodes[id] = { id, parentId: pid, title: txt, kind, done, finalized: meta.finalized, priority, notes: '', collapsed: false, children: [] };
           nodes[pid].children.push(id);
           stack[depth] = id;
         }
+        const linked = relinkMapWithPlanner(nodes);
         mmPushUndo();
         ws.map = { rootId, layoutMode: 'balanced', nodes };
         mmSelId = rootId; input.value = '';
         mmRenderAll(); mmFitView(); saveWs();
-        showToast(`Opened ${file.name}`);
+        showToast(linked ? `Opened ${file.name} (synced ${linked} task(s) with Time Planner)` : `Opened ${file.name}`);
       };
 
       // Mind map canvas pan/zoom/keyboard
@@ -3523,6 +3851,114 @@ UNIFIED_APP_PAGE = r"""<!DOCTYPE html>
         mmZoom = nz;
         mmApplyTransform();
       }, { passive: false });
+      function mmCenterOf(p) { return { cx: p.x + p.w / 2, cy: p.y + p.h / 2 }; }
+      function mmEnsureVisible(id) {
+        const vpEl = document.getElementById('mm-viewport');
+        const pos = mmPos[id];
+        if (!vpEl || !pos) return;
+        const vp = vpEl.getBoundingClientRect();
+        if (!vp.width || !vp.height) return;
+        const pad = 48;
+        const sx1 = pos.x * mmZoom + mmPanX;
+        const sy1 = pos.y * mmZoom + mmPanY;
+        const sx2 = (pos.x + pos.w) * mmZoom + mmPanX;
+        const sy2 = (pos.y + pos.h) * mmZoom + mmPanY;
+        let moved = false;
+        if (sx1 < pad) { mmPanX += (pad - sx1); moved = true; }
+        else if (sx2 > vp.width - pad) { mmPanX -= (sx2 - (vp.width - pad)); moved = true; }
+        if (sy1 < pad) { mmPanY += (pad - sy1); moved = true; }
+        else if (sy2 > vp.height - pad) { mmPanY -= (sy2 - (vp.height - pad)); moved = true; }
+        if (moved) mmApplyTransform();
+      }
+      function mmPickVerticalSpatial(curId, dir) {
+        const curPos = mmPos[curId];
+        if (!curPos) return null;
+        const { cx, cy } = mmCenterOf(curPos);
+        let bestId = null, bestScore = Infinity;
+        for (const [id, p] of Object.entries(mmPos)) {
+          if (id === curId) continue;
+          const c = mmCenterOf(p);
+          const dy = dir === 'up' ? cy - c.cy : c.cy - cy;
+          if (dy <= 6) continue;
+          const dx = Math.abs(c.cx - cx);
+          const sidePenalty = (curPos.side !== 'center' && p.side !== curPos.side) ? 600 : 0;
+          const depthPenalty = Math.abs(p.depth - curPos.depth) * 140;
+          const score = dy + dx * 0.8 + depthPenalty + sidePenalty;
+          if (score < bestScore) { bestScore = score; bestId = id; }
+        }
+        return bestId;
+      }
+      window.mmNavigateArrow = function (key) {
+        if (!ws.map.rootId) return;
+        const curId = mmSelId && mmNode(mmSelId) ? mmSelId : ws.map.rootId;
+        const cur = mmNode(curId);
+        if (!cur) return;
+        if (!mmPos[curId]) mmComputeLayout();
+        const curPos = mmPos[curId];
+        if (!curPos) return;
+        let nextId = null;
+        let expanded = false;
+
+        const pickClosestChild = (childIds) => {
+          const { cy } = mmCenterOf(curPos);
+          let best = childIds[0] || null, bestDist = Infinity;
+          for (const cid of childIds) {
+            const p = mmPos[cid];
+            if (!p) continue;
+            const d = Math.abs((p.y + p.h / 2) - cy);
+            if (d < bestDist) { bestDist = d; best = cid; }
+          }
+          return best;
+        };
+
+        if (key === 'ArrowRight' || key === 'ArrowLeft') {
+          if (curPos.side === 'center') {
+            const wantSide = key === 'ArrowRight' ? 'right' : 'left';
+            const sideKids = cur.children.filter(cid => mmPos[cid] && mmPos[cid].side === wantSide);
+            if (sideKids.length) nextId = pickClosestChild(sideKids);
+            else if (cur.collapsed && cur.children.length) {
+              cur.collapsed = false;
+              expanded = true;
+              mmComputeLayout();
+              const refreshed = cur.children.filter(cid => mmPos[cid] && mmPos[cid].side === wantSide);
+              nextId = pickClosestChild(refreshed.length ? refreshed : cur.children);
+            }
+          } else {
+            const towardChildren = (curPos.side === 'right' && key === 'ArrowRight') || (curPos.side === 'left' && key === 'ArrowLeft');
+            if (towardChildren) {
+              if (cur.children.length) {
+                if (cur.collapsed) {
+                  cur.collapsed = false;
+                  expanded = true;
+                  mmComputeLayout();
+                }
+                nextId = pickClosestChild(cur.children);
+              }
+            } else {
+              if (cur.parentId && mmNode(cur.parentId)) nextId = cur.parentId;
+            }
+          }
+        } else if (key === 'ArrowUp' || key === 'ArrowDown') {
+          const dir = key === 'ArrowUp' ? 'up' : 'down';
+          if (cur.parentId && mmNode(cur.parentId)) {
+            const sibs = mmNode(cur.parentId).children
+              .filter(cid => mmPos[cid] && (curPos.side === 'center' || mmPos[cid].side === curPos.side))
+              .sort((a, b) => (mmPos[a].y + mmPos[a].h / 2) - (mmPos[b].y + mmPos[b].h / 2));
+            const idx = sibs.indexOf(curId);
+            if (dir === 'up' && idx > 0) nextId = sibs[idx - 1];
+            else if (dir === 'down' && idx >= 0 && idx < sibs.length - 1) nextId = sibs[idx + 1];
+          }
+          if (!nextId) nextId = mmPickVerticalSpatial(curId, dir);
+        }
+
+        if (nextId && mmNode(nextId)) {
+          mmSelId = nextId;
+          mmRenderAll();
+          mmEnsureVisible(nextId);
+          if (expanded) saveWs();
+        }
+      };
+
       mmVp.addEventListener('keydown', e => {
         if (mmEditId) return;
         if (e.key === 'Tab' && !e.shiftKey) { e.preventDefault(); mmAddChild(); }
@@ -3531,6 +3967,7 @@ UNIFIED_APP_PAGE = r"""<!DOCTYPE html>
         else if (e.key === 't' || e.key === 'T') { e.preventDefault(); mmToggleKind(); }
         else if (e.key === 'F2') { e.preventDefault(); mmStartEdit(); }
         else if (e.key === 'Delete' || e.key === 'Backspace') { e.preventDefault(); mmDeleteSelected(); }
+        else if (['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown'].includes(e.key)) { e.preventDefault(); mmNavigateArrow(e.key); }
       });
 
       // ===================================================================
@@ -3590,6 +4027,51 @@ UNIFIED_APP_PAGE = r"""<!DOCTYPE html>
         ws.diagram.nodes.push(copy);
         dgSelId = copy.id;
         dgSyncCode(); dgRenderAll(); saveWs();
+      };
+      window.dgExportJson = function () {
+        const fname = promptSaveFileName('Save design diagram as (.json):', 'design-diagram', '.json');
+        if (!fname) return;
+        dgSyncCode();
+        const a = document.createElement('a');
+        a.href = URL.createObjectURL(new Blob([JSON.stringify(ws.diagram, null, 2)], { type: 'application/json' }));
+        a.download = fname;
+        a.click();
+        showToast(`Saved "${fname}"`);
+      };
+      window.dgExportMermaid = function () {
+        const fname = promptSaveFileName('Export Mermaid diagram as (.mmd):', 'design-diagram', '.mmd');
+        if (!fname) return;
+        dgSyncCode();
+        const a = document.createElement('a');
+        a.href = URL.createObjectURL(new Blob([ws.diagram.mermaidCode || dgSerialize()], { type: 'text/plain' }));
+        a.download = fname;
+        a.click();
+        showToast(`Saved "${fname}"`);
+      };
+      window.dgImportJson = async function (input) {
+        const file = input.files?.[0]; if (!file) return;
+        try {
+          const parsed = JSON.parse(await file.text());
+          if (!parsed || !Array.isArray(parsed.nodes) || !Array.isArray(parsed.edges)) {
+            showToast('Invalid diagram JSON file');
+            return;
+          }
+          dgPushUndo();
+          ws.diagram = {
+            direction: parsed.direction || 'LR',
+            nodes: parsed.nodes,
+            edges: parsed.edges,
+            mermaidCode: parsed.mermaidCode || ''
+          };
+          dgSelId = ws.diagram.nodes[0]?.id || null;
+          dgEditId = null;
+          dgSyncCode(); dgRenderAll(); saveWs();
+          showToast(`Opened "${file.name}"`);
+        } catch (err) {
+          showToast('Could not read diagram JSON');
+        } finally {
+          input.value = '';
+        }
       };
 
       function dgNode(id) { return ws.diagram.nodes.find(n => n.id === id) || null; }
@@ -3972,17 +4454,15 @@ UNIFIED_APP_PAGE = r"""<!DOCTYPE html>
       };
 
       function plFindTodo(id) { return ws.planner.todos.find(t => t.id === id) || null; }
+      function plTodosAt(dateStr, s) {
+        return ws.planner.todos.filter(t => t.scheduledDate === dateStr && t.scheduledStartSlot !== null && s >= t.scheduledStartSlot && s < t.scheduledStartSlot + (t.slotsCount || 1));
+      }
       function plTodoAt(dateStr, s) {
-        return ws.planner.todos.find(t => t.scheduledDate === dateStr && t.scheduledStartSlot !== null && s >= t.scheduledStartSlot && s < t.scheduledStartSlot + (t.slotsCount || 1)) || null;
+        return plTodosAt(dateStr, s)[0] || null;
       }
       function plCanPlace(dateStr, start, span, ignoreId = null) {
-        if (start < 0 || start + span > 48) return false;
-        for (let s = start; s < start + span; s++) {
-          if (ws.planner.blocks[`${dateStr}|${s}`]) return false;
-          const ot = plTodoAt(dateStr, s);
-          if (ot && ot.id !== ignoreId) return false;
-        }
-        return true;
+        // Allow overlapping multiple tasks/blocks at the same time; only prevent running past midnight.
+        return start >= 0 && start + span <= 48;
       }
       function plPlayChime() {
         if (!ws.planner.settings.soundEnabled) return;
@@ -4111,7 +4591,7 @@ UNIFIED_APP_PAGE = r"""<!DOCTYPE html>
         const sv = document.getElementById('pl-new-slot').value;
         const startSlot = sv === '' ? null : Number(sv);
         if (startSlot !== null && !plCanPlace(ws.planner.selectedDate, startSlot, slotsCount)) {
-          showToast(`Cannot fit ${formatDuration(slotsCount)} at ${slotTime(startSlot)} (overlap or past midnight).`);
+          showToast(`Cannot fit ${formatDuration(slotsCount)} at ${slotTime(startSlot)} (runs past midnight).`);
           return;
         }
         ws.planner.todos.unshift({
@@ -4141,8 +4621,14 @@ UNIFIED_APP_PAGE = r"""<!DOCTYPE html>
       window.plToggleDone = function (id) {
         const t = plFindTodo(id); if (!t) return;
         t.done = !t.done;
-        if (t.sourceNodeId && ws.map.nodes[t.sourceNodeId]) ws.map.nodes[t.sourceNodeId].done = t.done;
+        let synced = false;
+        if (t.sourceNodeId && ws.map.nodes[t.sourceNodeId]) {
+          ws.map.nodes[t.sourceNodeId].kind = 'todo';
+          ws.map.nodes[t.sourceNodeId].done = t.done;
+          synced = true;
+        }
         plRenderAll(); saveWs();
+        if (synced) showToast(t.done ? 'Task completed (synced with Mind Map)' : 'Task reopened (synced with Mind Map)');
       };
       window.plDeleteTodo = function (id) {
         ws.planner.todos = ws.planner.todos.filter(t => t.id !== id);
@@ -4160,7 +4646,7 @@ UNIFIED_APP_PAGE = r"""<!DOCTYPE html>
       window.plAssign = function (id, s) {
         const t = plFindTodo(id); if (!t) return;
         if (!plCanPlace(ws.planner.selectedDate, s, t.slotsCount || 1, t.id)) {
-          showToast(`Need ${formatDuration(t.slotsCount || 1)} of open slots starting ${slotTime(s)}.`);
+          showToast(`Cannot schedule ${formatDuration(t.slotsCount || 1)} starting ${slotTime(s)} (runs past midnight).`);
           return;
         }
         t.scheduledDate = ws.planner.selectedDate;
@@ -4170,18 +4656,156 @@ UNIFIED_APP_PAGE = r"""<!DOCTYPE html>
         plRenderAll(); saveWs();
         showToast(`Scheduled "${t.title}" for ${slotRange(s, t.slotsCount || 1)}`);
       };
+      function plFormatTime12(hhmm) {
+        if (!hhmm || !hhmm.includes(':')) return hhmm || '';
+        let [h, m] = hhmm.split(':').map(Number);
+        const ap = h >= 12 ? 'PM' : 'AM';
+        h = h % 12 || 12;
+        return `${h}:${String(m).padStart(2, '0')} ${ap}`;
+      }
+      function plRenderLogHistory(t) {
+        const logs = Array.isArray(t.logs) ? t.logs : [];
+        document.getElementById('pl-log-count-pill').textContent = `${logs.length} entr${logs.length === 1 ? 'y' : 'ies'}`;
+        const box = document.getElementById('pl-log-history');
+        if (!logs.length) {
+          box.innerHTML = `<div class="empty-box" style="padding:14px;">No execution logs yet. Record what was done and set the next action above.</div>`;
+          return;
+        }
+        box.innerHTML = logs.map(lg => `
+          <div class="pl-log-item">
+            <div class="pl-log-item-head">
+              <div style="display:flex; align-items:center; gap:6px; flex-wrap:wrap;">
+                <strong>${esc(shortDateLabel(lg.date))} · ${esc(plFormatTime12(lg.time))}</strong>
+                ${lg.slotRange ? `<span class="pill">Slot ${esc(lg.slotRange)}</span>` : ''}
+                ${lg.rescheduledTo ? `<span class="pill pill-green">Rescheduled → ${esc(lg.rescheduledTo)}</span>` : ''}
+              </div>
+              <button type="button" class="btn btn-xs btn-danger" onclick="plDeleteLog('${t.id}', '${lg.id}')">Del</button>
+            </div>
+            <div><strong>Outcome:</strong> ${esc(lg.doneNotes).replace(/\n/g, '<br/>')}</div>
+            ${(lg.nextAction || lg.nextDate) ? `<div class="pl-log-next"><strong>Next Action:</strong> ${esc(lg.nextAction || 'Continue execution')}${lg.nextDate ? ` · <strong>${esc(friendlyDate(lg.nextDate))}</strong>${lg.nextSlot !== null && lg.nextSlot !== undefined ? ` at ${esc(formatSlot12(lg.nextSlot))}` : ''}` : ''}</div>` : ''}
+          </div>
+        `).join('');
+      }
+      window.plOpenLogModal = function (todoId) {
+        const t = plFindTodo(todoId);
+        if (!t) return;
+        if (!Array.isArray(t.logs)) t.logs = [];
+        const now = new Date();
+        const hhmm = `${String(now.getHours()).padStart(2, '0')}:${String(now.getMinutes()).padStart(2, '0')}`;
+        document.getElementById('pl-log-todo-id').value = t.id;
+        document.getElementById('pl-log-modal-title').textContent = `Execution Log — ${t.title}`;
+        document.getElementById('pl-log-meta').textContent =
+          `Status: ${t.done ? 'Completed' : 'Open'} · ` +
+          (t.scheduledDate ? `Currently scheduled: ${friendlyDate(t.scheduledDate)} (${slotRange(t.scheduledStartSlot, t.slotsCount || 1)})` : 'Currently unscheduled');
+        document.getElementById('pl-log-date').value = todayStr();
+        document.getElementById('pl-log-time').value = hhmm;
+        document.getElementById('pl-log-done').value = '';
+        document.getElementById('pl-log-next').value = '';
+        document.getElementById('pl-log-next-date').value = '';
+        document.getElementById('pl-log-reschedule').checked = false;
+        document.getElementById('pl-log-mark-done').checked = false;
+
+        const nextSlotSel = document.getElementById('pl-log-next-slot');
+        const defaultSlot = t.scheduledStartSlot !== null && t.scheduledStartSlot !== undefined ? t.scheduledStartSlot : Math.min(46, Math.max(16, currentSlotIdx()));
+        nextSlotSel.innerHTML = Array.from({ length: 48 }, (_, s) => `<option value="${s}"${s === defaultSlot ? ' selected' : ''}>${formatSlot12(s)} (${slotRange(s, 1)})</option>`).join('');
+
+        const nextDurSel = document.getElementById('pl-log-next-dur');
+        nextDurSel.innerHTML = buildDurationOptions(Math.min(10, t.slotsCount || 1));
+
+        plRenderLogHistory(t);
+        document.getElementById('pl-log-modal').showModal();
+      };
+      window.plSaveLog = function (e) {
+        e.preventDefault();
+        const id = document.getElementById('pl-log-todo-id').value;
+        const t = plFindTodo(id);
+        if (!t) return;
+        if (!Array.isArray(t.logs)) t.logs = [];
+
+        const execDate = document.getElementById('pl-log-date').value || todayStr();
+        const execTime = document.getElementById('pl-log-time').value || '09:00';
+        const doneNotes = document.getElementById('pl-log-done').value.trim();
+        if (!doneNotes) return;
+        const nextAction = document.getElementById('pl-log-next').value.trim();
+        const nextDate = document.getElementById('pl-log-next-date').value;
+        const nextSlot = Number(document.getElementById('pl-log-next-slot').value);
+        const nextDur = Math.max(1, Number(document.getElementById('pl-log-next-dur').value) || t.slotsCount || 1);
+        const wantReschedule = document.getElementById('pl-log-reschedule').checked && !!nextDate;
+        const markDone = document.getElementById('pl-log-mark-done').checked;
+
+        let rescheduledTo = '';
+        if (wantReschedule && !markDone) {
+          if (!plCanPlace(nextDate, nextSlot, nextDur, t.id)) {
+            showToast(`Cannot reschedule ${formatDuration(nextDur)} starting ${formatSlot12(nextSlot)} (runs past midnight).`);
+            return;
+          }
+          t.scheduledDate = nextDate;
+          t.scheduledStartSlot = nextSlot;
+          t.slotsCount = nextDur;
+          if (t.reminder) t.reminder.firedKey = null;
+          ws.planner.selectedDate = nextDate;
+          rescheduledTo = `${shortDateLabel(nextDate)}, ${formatSlot12(nextSlot)}`;
+        }
+        if (markDone) {
+          t.done = true;
+          if (t.sourceNodeId && ws.map.nodes[t.sourceNodeId]) {
+            ws.map.nodes[t.sourceNodeId].kind = 'todo';
+            ws.map.nodes[t.sourceNodeId].done = true;
+          }
+        }
+
+        const entry = {
+          id: uid('lg'),
+          date: execDate,
+          time: execTime,
+          slotRange: t.scheduledDate ? slotRange(t.scheduledStartSlot, t.slotsCount || 1) : '',
+          doneNotes,
+          nextAction,
+          nextDate: nextDate || '',
+          nextSlot: nextDate ? nextSlot : null,
+          rescheduledTo,
+          createdAt: Date.now()
+        };
+        t.logs.unshift(entry);
+        t.logs.sort((a, b) => `${b.date} ${b.time}`.localeCompare(`${a.date} ${a.time}`) || (b.createdAt - a.createdAt));
+
+        saveWs();
+        plRenderAll();
+        if (ws.activeView === 'mindmap') mmRenderAll();
+        document.getElementById('pl-log-done').value = '';
+        document.getElementById('pl-log-next').value = '';
+        document.getElementById('pl-log-next-date').value = '';
+        document.getElementById('pl-log-reschedule').checked = false;
+        document.getElementById('pl-log-meta').textContent =
+          `Status: ${t.done ? 'Completed' : 'Open'} · ` +
+          (t.scheduledDate ? `Currently scheduled: ${friendlyDate(t.scheduledDate)} (${slotRange(t.scheduledStartSlot, t.slotsCount || 1)})` : 'Currently unscheduled');
+        plRenderLogHistory(t);
+        showToast(rescheduledTo ? `Logged & rescheduled to ${rescheduledTo}` : (markDone ? 'Logged & marked completed!' : 'Execution log saved!'));
+      };
+      window.plDeleteLog = function (todoId, logId) {
+        const t = plFindTodo(todoId);
+        if (!t || !Array.isArray(t.logs)) return;
+        t.logs = t.logs.filter(lg => lg.id !== logId);
+        saveWs();
+        plRenderLogHistory(t);
+        plRenderAll();
+      };
+
       window.plToggleEditTodo = function (id) { plEditTodoId = plEditTodoId === id ? null : id; plRenderTodos(); };
       window.plSaveEditTodo = function (id) {
         const t = plFindTodo(id); if (!t) return;
         const newDur = readDurationSlots(`pl-ed-dur-${id}`, `pl-ed-custom-${id}`);
         if (t.scheduledDate && t.scheduledStartSlot !== null && !plCanPlace(t.scheduledDate, t.scheduledStartSlot, newDur, t.id)) {
-          showToast(`Cannot resize to ${formatDuration(newDur)} here (overlaps another slot).`);
+          showToast(`Cannot resize to ${formatDuration(newDur)} here (runs past midnight).`);
           return;
         }
         t.title = document.getElementById(`pl-ed-title-${id}`).value.trim() || t.title;
         t.slotsCount = newDur;
         t.priority = document.getElementById(`pl-ed-prio-${id}`).value;
         t.reminder.leadMinutes = Number(document.getElementById(`pl-ed-lead-${id}`).value);
+        if (t.sourceNodeId && ws.map.nodes[t.sourceNodeId]) {
+          ws.map.nodes[t.sourceNodeId].title = t.title;
+        }
         plEditTodoId = null;
         plRenderAll(); saveWs();
       };
@@ -4212,9 +4836,12 @@ UNIFIED_APP_PAGE = r"""<!DOCTYPE html>
                 ${t.priority === 'high' ? `<span class="pill pill-red">High</span>` : ''}
                 ${t.scheduledDate ? `<span class="pill pill-green">${esc(t.scheduledDate)} · ${slotRange(t.scheduledStartSlot, sc)}</span>` : `<span class="pill">Unscheduled</span>`}
                 ${t.sourceNodeId ? `<span class="pill pill-purple">MindMap</span>` : ''}
+                ${(t.logs && t.logs.length) ? `<span class="pill pill-amber">${t.logs.length} log${t.logs.length > 1 ? 's' : ''}</span>` : ''}
               </div>
+              ${(t.logs && t.logs.length) ? `<div class="pl-todo-latest"><strong>Last:</strong> ${esc(t.logs[0].doneNotes).slice(0, 90)}${t.logs[0].doneNotes.length > 90 ? '…' : ''}${t.logs[0].nextAction ? `<br/><strong>Next:</strong> ${esc(t.logs[0].nextAction)}${t.logs[0].nextDate ? ` (${esc(shortDateLabel(t.logs[0].nextDate))})` : ''}` : ''}</div>` : ''}
               <div class="pl-todo-actions">
                 <button type="button" class="btn btn-xs btn-primary" onclick="plStartPick('${t.id}')">${plPickTodoId === t.id ? 'Picking…' : (t.scheduledDate ? 'Move' : 'Schedule')}</button>
+                <button type="button" class="btn btn-xs" onclick="plOpenLogModal('${t.id}')">Log${(t.logs && t.logs.length) ? ` (${t.logs.length})` : ''}</button>
                 ${t.scheduledDate ? `<button type="button" class="btn btn-xs" onclick="plUnschedule('${t.id}')">Unschedule</button>` : ''}
                 <button type="button" class="btn btn-xs" onclick="plToggleEditTodo('${t.id}')">${isEd ? 'Close' : 'Edit'}</button>
                 <button type="button" class="btn btn-xs btn-danger" onclick="plDeleteTodo('${t.id}')">Del</button>
@@ -4284,35 +4911,42 @@ UNIFIED_APP_PAGE = r"""<!DOCTYPE html>
         for (let s = start; s < end; s++) {
           const key = `${d}|${s}`;
           const blk = ws.planner.blocks[key];
-          const todo = plTodoAt(d, s);
+          const todos = plTodosAt(d, s);
+          const allDone = todos.length > 0 && todos.every(t => t.done);
           const isEd = plEditSlotKey === key;
           let cls = `slot-row${s % 2 === 0 ? ' hour-start' : ''}${s === nowSlot ? ' is-now' : ''}`;
-          if (todo) cls += ` is-todo${todo.done ? ' is-done' : ''}`;
+          if (todos.length) cls += ` is-todo${allDone ? ' is-done' : ''}`;
           else if (blk) cls += ` is-cat-${blk.category || 'deep-work'}`;
           else cls += ' is-open';
 
           html += `<div class="${cls}" ondragover="event.preventDefault(); this.classList.add('is-drop')" ondragleave="this.classList.remove('is-drop')" ondrop="event.preventDefault(); this.classList.remove('is-drop'); if(plDragTodoId){plAssign(plDragTodoId, ${s}); plDragTodoId=null;}">`;
-          html += `<div class="slot-time"><span>${slotRange(s, 1)}</span>${s === nowSlot ? '<small style="color:var(--red);">NOW</small>' : ''}</div>`;
+          html += `<div class="slot-time"><span>${slotRange(s, 1)}</span>${todos.length > 1 ? `<small style="color:var(--accent);">${todos.length} tasks</small>` : (s === nowSlot ? '<small style="color:var(--red);">NOW</small>' : '')}</div>`;
           html += `<div class="slot-body">`;
-          if (todo) {
+          if (blk) {
+            html += `<div class="slot-line"><div class="slot-title-wrap">${esc(blk.title)} <span class="pill">${esc(blk.category)}</span></div><button type="button" class="btn btn-xs btn-danger" onclick="plClearBlock(${s})">Unblock</button></div>`;
+          }
+          for (const todo of todos) {
             const isHead = todo.scheduledStartSlot === s;
-            html += `<div class="slot-line"><div class="slot-title-wrap">`;
+            html += `<div class="slot-line"><div class="slot-title-wrap" style="${todo.done ? 'opacity:0.65; text-decoration:line-through;' : ''}">`;
             if (isHead) {
               html += `<input type="checkbox" ${todo.done ? 'checked' : ''} onchange="plToggleDone('${todo.id}')" /> <span>${esc(todo.title)}</span> <span class="pill pill-blue">${formatDuration(todo.slotsCount || 1)}</span>`;
             } else {
               html += `<span style="color:var(--muted); font-size:0.78rem;">↳ ${esc(todo.title)}</span>`;
             }
-            html += `</div>${isHead ? `<button type="button" class="btn btn-xs" onclick="plUnschedule('${todo.id}')">Clear</button>` : ''}</div>`;
-          } else if (blk) {
-            html += `<div class="slot-line"><div class="slot-title-wrap">${esc(blk.title)} <span class="pill">${esc(blk.category)}</span></div><button type="button" class="btn btn-xs btn-danger" onclick="plClearBlock(${s})">Unblock</button></div>`;
-          } else {
-            const fits = plPickTodoId ? plCanPlace(d, s, plFindTodo(plPickTodoId)?.slotsCount || 1, plPickTodoId) : false;
-            html += `<div class="slot-line"><span style="font-size:0.76rem; color:var(--muted);">${plPickTodoId ? (fits ? 'Open — fits here' : 'Not enough contiguous slots') : 'Open 30m slot'}</span>`;
-            if (plPickTodoId && fits) html += `<button type="button" class="btn btn-xs btn-primary" onclick="plAssign('${plPickTodoId}', ${s})">Place Here</button>`;
-            else if (!plPickTodoId) html += `<button type="button" class="btn btn-xs" onclick="plOpenSlotEdit(${s})">+ Block</button>`;
-            html += `</div>`;
+            html += `</div>${isHead ? `<div style="display:flex; gap:4px; align-items:center;"><button type="button" class="btn btn-xs" onclick="plOpenLogModal('${todo.id}')">Log${(todo.logs && todo.logs.length) ? ` (${todo.logs.length})` : ''}</button><button type="button" class="btn btn-xs" onclick="plUnschedule('${todo.id}')">Clear</button></div>` : ''}</div>`;
           }
-          if (isEd && !todo) {
+          const fits = plPickTodoId ? plCanPlace(d, s, plFindTodo(plPickTodoId)?.slotsCount || 1, plPickTodoId) : false;
+          const alreadyHere = plPickTodoId ? todos.some(t => t.id === plPickTodoId) : false;
+          if (plPickTodoId && !alreadyHere) {
+            html += `<div class="slot-line"><span style="font-size:0.76rem; color:var(--muted);">${fits ? (todos.length || blk ? 'Can stack / share this slot' : 'Open — fits here') : 'Runs past midnight'}</span>`;
+            if (fits) html += `<button type="button" class="btn btn-xs btn-primary" onclick="plAssign('${plPickTodoId}', ${s})">${todos.length || blk ? 'Also Place Here' : 'Place Here'}</button>`;
+            html += `</div>`;
+          } else if (!todos.length && !blk && !plPickTodoId) {
+            html += `<div class="slot-line"><span style="font-size:0.76rem; color:var(--muted);">Open 30m slot</span><button type="button" class="btn btn-xs" onclick="plOpenSlotEdit(${s})">+ Block</button></div>`;
+          } else if (!blk && !plPickTodoId) {
+            html += `<div class="slot-line" style="justify-content:flex-end;"><button type="button" class="btn btn-xs" onclick="plOpenSlotEdit(${s})">+ Block</button></div>`;
+          }
+          if (isEd) {
             html += `
               <div class="slot-inline-edit">
                 <div class="row-2">
@@ -4393,8 +5027,11 @@ UNIFIED_APP_PAGE = r"""<!DOCTYPE html>
         plRenderAll(); saveWs(); showToast('Sample 2h block & break loaded!');
       };
       window.plExportCsv = function () {
-        const rows = ['Title,Date,Time,Duration,Status'];
-        for (const t of ws.planner.todos) rows.push(`"${t.title.replace(/"/g, '""')}",${t.scheduledDate || ''},${t.scheduledDate ? slotRange(t.scheduledStartSlot, t.slotsCount || 1) : 'Backlog'},${formatDuration(t.slotsCount || 1)},${t.done ? 'Done' : 'Open'}`);
+        const rows = ['Title,Date,Time,Duration,Status,LogsCount,LatestOutcome,NextAction,NextDate'];
+        for (const t of ws.planner.todos) {
+          const lg = (t.logs && t.logs[0]) || null;
+          rows.push(`"${t.title.replace(/"/g, '""')}",${t.scheduledDate || ''},${t.scheduledDate ? slotRange(t.scheduledStartSlot, t.slotsCount || 1) : 'Backlog'},${formatDuration(t.slotsCount || 1)},${t.done ? 'Done' : 'Open'},${(t.logs || []).length},"${((lg?.doneNotes || '').replace(/\n/g, ' ')).replace(/"/g, '""')}","${((lg?.nextAction || '').replace(/\n/g, ' ')).replace(/"/g, '""')}",${lg?.nextDate || ''}`);
+        }
         const a = document.createElement('a');
         a.href = URL.createObjectURL(new Blob([rows.join('\n')], { type: 'text/csv' }));
         a.download = `schedule-${ws.planner.selectedDate}.csv`;
@@ -4782,6 +5419,7 @@ UNIFIED_APP_PAGE = r"""<!DOCTYPE html>
           if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z' && !e.shiftKey) { e.preventDefault(); mmUndo(); }
           else if ((e.ctrlKey || e.metaKey) && (e.key.toLowerCase() === 'y' || (e.key.toLowerCase() === 'z' && e.shiftKey))) { e.preventDefault(); mmRedo(); }
           else if ((e.key === 'Delete' || e.key === 'Backspace') && document.activeElement !== document.getElementById('mm-viewport')) { e.preventDefault(); mmDeleteSelected(); }
+          else if (['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown'].includes(e.key) && document.activeElement !== document.getElementById('mm-viewport')) { e.preventDefault(); mmNavigateArrow(e.key); }
         } else if (ws.activeView === 'diagrams' && !dgEditId) {
           if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z' && !e.shiftKey) { e.preventDefault(); dgUndo(); }
           else if ((e.ctrlKey || e.metaKey) && (e.key.toLowerCase() === 'y' || (e.key.toLowerCase() === 'z' && e.shiftKey))) { e.preventDefault(); dgRedo(); }
