@@ -24,7 +24,10 @@ Usage:
 """
 
 import argparse
+import hashlib
+import hmac
 import json
+import secrets
 import os
 import re
 import socket
@@ -35,12 +38,84 @@ import webbrowser
 from datetime import datetime, timezone
 from html.parser import HTMLParser
 from http import HTTPStatus
+from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, urlparse
 
 APP_DIR = os.path.dirname(os.path.abspath(__file__))
-DB_PATH = os.path.join(APP_DIR, "bookmarks.db")
+DATA_DIR = os.path.abspath(os.environ.get("APP_DATA_DIR") or APP_DIR)
+DB_PATH = os.path.join(DATA_DIR, "bookmarks.db")
+MINDMAPS_DIR = os.path.join(DATA_DIR, "mindmaps")
+DIAGRAMS_DIR = os.path.join(DATA_DIR, "diagrams")
+SESSION_COOKIE_NAME = "ts_session"
 DB_LOCK = threading.Lock()
+
+MINDMAP_EXTS = (".md", ".markdown", ".txt")
+DIAGRAM_EXTS = (".json", ".mmd")
+
+
+def ensure_workspace_dirs() -> None:
+    os.makedirs(MINDMAPS_DIR, exist_ok=True)
+    os.makedirs(DIAGRAMS_DIR, exist_ok=True)
+
+
+def safe_workspace_file(kind: str, name: str, loc: str = "folder"):
+    if kind not in ("mindmap", "diagram"):
+        return None
+    raw = (name or "").strip()
+    if not raw or "/" in raw or "\\" in raw or ".." in raw or os.path.basename(raw) != raw:
+        return None
+    exts = MINDMAP_EXTS if kind == "mindmap" else DIAGRAM_EXTS
+    if not raw.lower().endswith(exts):
+        return None
+    base_dir = APP_DIR if loc == "root" else (MINDMAPS_DIR if kind == "mindmap" else DIAGRAMS_DIR)
+    full = os.path.realpath(os.path.join(base_dir, raw))
+    if os.path.dirname(full) != os.path.realpath(base_dir):
+        return None
+    return full
+
+
+def list_workspace_files() -> dict:
+    ensure_workspace_dirs()
+    def scan(directory: str, exts: tuple, loc: str, skip_names: set):
+        out = []
+        if not os.path.isdir(directory):
+            return out
+        try:
+            for fn in os.listdir(directory):
+                if fn.lower() in skip_names:
+                    continue
+                if not fn.lower().endswith(exts):
+                    continue
+                fp = os.path.join(directory, fn)
+                if not os.path.isfile(fp):
+                    continue
+                st = os.stat(fp)
+                out.append({
+                    "name": fn,
+                    "loc": loc,
+                    "size": st.st_size,
+                    "mtime": int(st.st_mtime * 1000),
+                })
+        except OSError:
+            pass
+        return out
+
+    mm = scan(MINDMAPS_DIR, MINDMAP_EXTS, "folder", set())
+    mm_names = {x["name"].lower() for x in mm}
+    for x in scan(APP_DIR, (".md", ".markdown"), "root", {"readme.md"}):
+        if x["name"].lower() not in mm_names:
+            mm.append(x)
+    mm.sort(key=lambda x: (-x["mtime"], x["name"].lower()))
+
+    dg = scan(DIAGRAMS_DIR, DIAGRAM_EXTS, "folder", set())
+    dg_names = {x["name"].lower() for x in dg}
+    for x in scan(APP_DIR, (".mmd",), "root", set()):
+        if x["name"].lower() not in dg_names:
+            dg.append(x)
+    dg.sort(key=lambda x: (-x["mtime"], x["name"].lower()))
+
+    return {"mindmaps": mm, "diagrams": dg}
 
 
 def get_lan_ip() -> str:
@@ -205,6 +280,24 @@ def init_db(db_path: str = DB_PATH) -> None:
                         "UPDATE bookmarks SET targets_json = ? WHERE id = ?",
                         (tjson, row_id),
                     )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS workspace_state (
+                    key TEXT PRIMARY KEY,
+                    value_json TEXT NOT NULL,
+                    version INTEGER NOT NULL DEFAULT 1,
+                    updated_at TEXT NOT NULL
+                )
+                """
+            )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS sessions (
+                    token_hash TEXT PRIMARY KEY,
+                    created_at TEXT NOT NULL
+                )
+                """
+            )
             conn.commit()
         finally:
             conn.close()
@@ -360,11 +453,268 @@ def parse_bookmark_content(raw_text: str, source_label: str = "Browser") -> list
     return parser.results
 
 
+def _make_app_icon_png(size: int) -> bytes:
+    """Generate a crisp zero-dependency Task Studio PNG app icon using stdlib zlib/struct."""
+    import struct, zlib
+
+    w = h = size
+    bg = (15, 23, 42)        # #0f172a
+    accent = (15, 98, 254)   # #0f62fe
+    teal = (45, 212, 191)    # #2dd4bf
+    white = (248, 250, 252)  # #f8fafc
+    rad = size * 0.22
+
+    cx, cy = 0.50, 0.50
+    nodes = [
+        (0.28, 0.30, 0.085, teal),
+        (0.72, 0.30, 0.085, accent),
+        (0.28, 0.70, 0.085, accent),
+        (0.72, 0.70, 0.085, teal),
+        (cx, cy, 0.125, white),
+    ]
+    lines = [(0.28, 0.30, cx, cy), (0.72, 0.30, cx, cy), (0.28, 0.70, cx, cy), (0.72, 0.70, cx, cy)]
+    line_half = 0.032
+
+    def dist_to_seg(px, py, x1, y1, x2, y2):
+        dx, dy = x2 - x1, y2 - y1
+        t = ((px - x1) * dx + (py - y1) * dy) / (dx * dx + dy * dy + 1e-12)
+        t = 0.0 if t < 0.0 else (1.0 if t > 1.0 else t)
+        return ((px - (x1 + t * dx)) ** 2 + (py - (y1 + t * dy)) ** 2) ** 0.5
+
+    rows = bytearray()
+    for y in range(h):
+        rows.append(0)
+        ny = (y + 0.5) / h
+        for x in range(w):
+            nx = (x + 0.5) / w
+            qx = max(rad - x, x - (w - 1 - rad), 0.0)
+            qy = max(rad - y, y - (h - 1 - rad), 0.0)
+            if (qx * qx + qy * qy) > rad * rad:
+                rows.extend((0, 0, 0, 0))
+                continue
+            r, g, b = bg
+            r = min(255, int(r + (1.0 - ny) * 18))
+            g = min(255, int(g + (1.0 - ny) * 28))
+            b = min(255, int(b + (1.0 - ny) * 52))
+            for x1, y1, x2, y2 in lines:
+                if dist_to_seg(nx, ny, x1, y1, x2, y2) <= line_half:
+                    r, g, b = (148, 163, 184)
+                    break
+            for px, py, pr, col in nodes:
+                if (nx - px) ** 2 + (ny - py) ** 2 <= pr * pr:
+                    r, g, b = col
+            rows.extend((r, g, b, 255))
+
+    def chunk(ctype: bytes, data: bytes) -> bytes:
+        return struct.pack(">I", len(data)) + ctype + data + struct.pack(">I", zlib.crc32(ctype + data) & 0xFFFFFFFF)
+
+    ihdr = struct.pack(">IIBBBBB", w, h, 8, 6, 0, 0, 0)
+    idat = zlib.compress(bytes(rows), 9)
+    return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr) + chunk(b"IDAT", idat) + chunk(b"IEND", b"")
+
+
+PWA_ICON_SVG = """<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 192 192">
+  <rect width="192" height="192" rx="42" fill="#0f172a"/>
+  <g stroke="#94a3b8" stroke-width="10" stroke-linecap="round">
+    <line x1="54" y1="58" x2="96" y2="96"/>
+    <line x1="138" y1="58" x2="96" y2="96"/>
+    <line x1="54" y1="134" x2="96" y2="96"/>
+    <line x1="138" y1="134" x2="96" y2="96"/>
+  </g>
+  <circle cx="54" cy="58" r="16" fill="#2dd4bf"/>
+  <circle cx="138" cy="58" r="16" fill="#0f62fe"/>
+  <circle cx="54" cy="134" r="16" fill="#0f62fe"/>
+  <circle cx="138" cy="134" r="16" fill="#2dd4bf"/>
+  <circle cx="96" cy="96" r="24" fill="#f8fafc"/>
+</svg>"""
+
+PWA_MANIFEST_JSON = json.dumps({
+    "name": "Task Studio",
+    "short_name": "Task Studio",
+    "description": "Mind Map, Flow Diagrams, 30-minute Time Planner, Batch Clock & Team Bookmarks",
+    "start_url": "/",
+    "display": "standalone",
+    "orientation": "any",
+    "theme_color": "#0f172a",
+    "background_color": "#f5f6f7",
+    "icons": [
+        {"src": "/icon-192.png", "sizes": "192x192", "type": "image/png", "purpose": "any maskable"},
+        {"src": "/icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "any maskable"},
+        {"src": "/icon.svg", "sizes": "any", "type": "image/svg+xml"},
+    ],
+}, indent=2)
+
+PWA_SW_JS = """const CACHE_NAME = 'task-studio-shell-v1';
+const SHELL_URLS = ['/', '/manifest.json', '/icon.svg', '/icon-192.png'];
+
+self.addEventListener('install', (event) => {
+  event.waitUntil(
+    caches.open(CACHE_NAME).then((cache) => cache.addAll(SHELL_URLS).catch(() => {})).then(() => self.skipWaiting())
+  );
+});
+
+self.addEventListener('activate', (event) => {
+  event.waitUntil(
+    caches.keys().then((keys) => Promise.all(keys.filter((k) => k !== CACHE_NAME).map((k) => caches.delete(k)))).then(() => self.clients.claim())
+  );
+});
+
+self.addEventListener('fetch', (event) => {
+  const req = event.request;
+  if (req.method !== 'GET') return;
+  const url = new URL(req.url);
+  if (url.pathname.startsWith('/api/')) return;
+  event.respondWith(
+    fetch(req)
+      .then((res) => {
+        if (res && res.ok) {
+          const clone = res.clone();
+          caches.open(CACHE_NAME).then((cache) => cache.put(req, clone)).catch(() => {});
+        }
+        return res;
+      })
+      .catch(() => caches.match(req).then((hit) => hit || caches.match('/')))
+  );
+});
+"""
+
+_ICON_PNG_CACHE = {}
+
+LOGIN_PAGE = """<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <meta name="theme-color" content="#0f172a" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="mobile-web-app-capable" content="yes" />
+  <link rel="manifest" href="/manifest.json" />
+  <link rel="icon" type="image/svg+xml" href="/icon.svg" />
+  <link rel="apple-touch-icon" href="/icon-192.png" />
+  <title>Sign in — Task Studio</title>
+  <style>
+    *, *::before, *::after { box-sizing: border-box; }
+    body {
+      margin: 0;
+      min-height: 100vh;
+      min-height: 100dvh;
+      display: grid;
+      place-items: center;
+      background: #0f172a;
+      color: #f8fafc;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      padding: 16px;
+    }
+    .card {
+      width: 100%;
+      max-width: 360px;
+      background: #1e293b;
+      border: 1px solid #334155;
+      border-radius: 14px;
+      padding: 28px 24px;
+      box-shadow: 0 20px 50px rgba(0, 0, 0, 0.45);
+    }
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      margin-bottom: 6px;
+    }
+    .brand img { width: 32px; height: 32px; border-radius: 8px; }
+    h1 { margin: 0; font-size: 1.25rem; font-weight: 700; }
+    p { margin: 0 0 20px; font-size: 0.88rem; color: #94a3b8; }
+    label { display: block; font-size: 0.8rem; font-weight: 600; color: #cbd5e1; margin-bottom: 6px; }
+    input[type="password"] {
+      width: 100%;
+      padding: 11px 12px;
+      border-radius: 8px;
+      border: 1px solid #475569;
+      background: #0f172a;
+      color: #f8fafc;
+      font-size: 1rem;
+      outline: none;
+    }
+    input[type="password"]:focus { border-color: #3b82f6; box-shadow: 0 0 0 3px rgba(59, 130, 246, 0.25); }
+    button {
+      margin-top: 14px;
+      width: 100%;
+      padding: 11px 14px;
+      border: none;
+      border-radius: 8px;
+      background: #0f62fe;
+      color: #fff;
+      font-size: 0.95rem;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    button:hover { background: #0043ce; }
+    button:disabled { opacity: 0.65; cursor: wait; }
+    .err {
+      margin-top: 12px;
+      font-size: 0.82rem;
+      color: #fca5a5;
+      min-height: 1.2em;
+    }
+  </style>
+</head>
+<body>
+  <form class="card" id="login-form">
+    <div class="brand">
+      <img src="/icon.svg" alt="Task Studio" />
+      <h1>Task Studio</h1>
+    </div>
+    <p>Enter your workspace password to continue.</p>
+    <label for="pw">Password</label>
+    <input id="pw" type="password" autocomplete="current-password" autofocus required />
+    <button type="submit" id="submit-btn">Sign in</button>
+    <div class="err" id="err"></div>
+  </form>
+  <script>
+    const form = document.getElementById('login-form');
+    const pw = document.getElementById('pw');
+    const err = document.getElementById('err');
+    const btn = document.getElementById('submit-btn');
+    form.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      err.textContent = '';
+      btn.disabled = true;
+      try {
+        const res = await fetch('/api/auth/login', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ password: pw.value })
+        });
+        const data = await res.json().catch(() => ({}));
+        if (res.ok && data.ok) {
+          location.replace('/');
+          return;
+        }
+        err.textContent = data.error || 'Incorrect password.';
+        pw.select();
+      } catch (_) {
+        err.textContent = 'Could not reach server. Please try again.';
+      } finally {
+        btn.disabled = false;
+      }
+    });
+  </script>
+</body>
+</html>
+"""
+
 UNIFIED_APP_PAGE = r"""<!DOCTYPE html>
 <html lang="en" data-theme="light">
 <head>
   <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <meta name="theme-color" content="#0f172a" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <meta name="apple-mobile-web-app-title" content="Task Studio" />
+  <link rel="manifest" href="/manifest.json" />
+  <link rel="icon" type="image/svg+xml" href="/icon.svg" />
+  <link rel="apple-touch-icon" href="/icon-192.png" />
   <title>Task Studio — Mind Map, Diagrams, Planner &amp; Bookmarks</title>
   <style>
     /* =====================================================================
@@ -590,6 +940,32 @@ UNIFIED_APP_PAGE = r"""<!DOCTYPE html>
       white-space: nowrap;
     }
     .top-btn:hover { background: rgba(255, 255, 255, 0.12); }
+    .sync-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 4px 10px;
+      border-radius: 999px;
+      font-size: 0.74rem;
+      font-weight: 600;
+      border: 1px solid rgba(255, 255, 255, 0.2);
+      background: rgba(255, 255, 255, 0.08);
+      color: var(--header-text);
+      cursor: pointer;
+      white-space: nowrap;
+      font-family: var(--font-mono);
+    }
+    .sync-pill:hover { background: rgba(255, 255, 255, 0.16); }
+    .sync-dot {
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+      background: #94a3b8;
+      display: inline-block;
+    }
+    .sync-pill[data-state="synced"] .sync-dot { background: #34d399; }
+    .sync-pill[data-state="saving"] .sync-dot { background: #fbbf24; }
+    .sync-pill[data-state="offline"] .sync-dot { background: #f87171; }
     .theme-sel {
       background: rgba(255, 255, 255, 0.1);
       color: var(--header-text);
@@ -930,11 +1306,92 @@ UNIFIED_APP_PAGE = r"""<!DOCTYPE html>
        ===================================================================== */
     .mm-layout {
       display: grid;
-      grid-template-columns: minmax(0, 1fr) 340px;
+      grid-template-columns: 220px minmax(0, 1fr) 330px;
       gap: 12px;
       align-items: start;
     }
-    @media (max-width: 980px) { .mm-layout { grid-template-columns: 1fr; } }
+    @media (max-width: 1180px) { .mm-layout { grid-template-columns: 1fr; } }
+    .files-panel {
+      display: flex;
+      flex-direction: column;
+      overflow: hidden;
+      max-height: calc(100vh - 105px);
+    }
+    .files-head {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 6px;
+      padding: 10px 12px;
+      border-bottom: 1px solid var(--border-subtle);
+      background: var(--surface);
+    }
+    .files-body {
+      padding: 8px;
+      display: grid;
+      gap: 12px;
+      overflow-y: auto;
+    }
+    .files-sec { display: grid; gap: 5px; }
+    .files-sec-head {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 4px;
+      padding: 0 2px;
+    }
+    .files-sec-title {
+      font-size: 0.72rem;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+      color: var(--muted);
+    }
+    .files-list { display: grid; gap: 3px; }
+    .file-row {
+      display: flex;
+      align-items: center;
+      gap: 4px;
+      padding: 5px 6px;
+      border-radius: 6px;
+      border: 1px solid transparent;
+      background: transparent;
+      cursor: pointer;
+      min-width: 0;
+      transition: background 0.1s, border-color 0.1s;
+    }
+    .file-row:hover { background: var(--surface-hover); border-color: var(--border-subtle); }
+    .file-row.is-active { background: var(--accent-soft); border-color: var(--accent); color: var(--accent); }
+    .file-row-name {
+      flex: 1;
+      min-width: 0;
+      font-size: 0.78rem;
+      font-weight: 600;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .file-row-badge {
+      font-size: 0.62rem;
+      font-family: var(--font-mono);
+      color: var(--muted);
+      flex-shrink: 0;
+    }
+    .file-row-del {
+      border: 0;
+      background: transparent;
+      color: var(--muted);
+      font-size: 0.86rem;
+      line-height: 1;
+      cursor: pointer;
+      padding: 1px 4px;
+      border-radius: 4px;
+      opacity: 0;
+      flex-shrink: 0;
+    }
+    .file-row:hover .file-row-del { opacity: 1; }
+    .file-row-del:hover { background: var(--red-soft); color: var(--red); }
+    .files-empty { font-size: 0.74rem; color: var(--muted); padding: 6px 4px; }
     .mm-canvas-panel { display: flex; flex-direction: column; overflow: hidden; }
     .mm-toolbar {
       display: flex;
@@ -1026,7 +1483,8 @@ UNIFIED_APP_PAGE = r"""<!DOCTYPE html>
       overflow-wrap: anywhere;
     }
     .depth-0 .mm-node-title { font-size: 1rem; font-weight: 700; }
-    .mm-node.is-done .mm-node-title { text-decoration: line-through; opacity: 0.65; }
+    .mm-node.is-done { background: var(--green-soft); border-color: var(--green); border-left-width: 4px; }
+    .mm-node.is-done .mm-node-title { text-decoration: none; color: var(--text); opacity: 0.92; }
 
     /* Full-box inline editor in Mind Map */
     .mm-node.is-editing { padding: 0; overflow: hidden; }
@@ -1120,11 +1578,90 @@ UNIFIED_APP_PAGE = r"""<!DOCTYPE html>
       background:
         linear-gradient(135deg, transparent 45%, var(--accent) 45%, var(--accent) 58%, transparent 58%, transparent 72%, var(--accent) 72%, var(--accent) 85%, transparent 85%);
     }
+    .resize-handle {
+      touch-action: none;
+    }
     .mm-node:hover .resize-handle,
     .mm-node.is-selected .resize-handle,
     .dg-node:hover .resize-handle,
     .dg-node.is-selected .resize-handle {
       opacity: 1;
+    }
+    .files-mobile-toggle { display: none; }
+    .files-close-btn { display: none; }
+    .files-backdrop {
+      display: none;
+      position: fixed;
+      inset: 0;
+      background: rgba(15, 23, 42, 0.48);
+      z-index: 90;
+    }
+    .files-backdrop.is-open { display: block; }
+    @media (pointer: coarse) {
+      .resize-handle {
+        width: 28px;
+        height: 28px;
+        right: -4px;
+        bottom: -4px;
+        opacity: 0.85;
+      }
+      .mm-node.is-selected .resize-handle,
+      .dg-node.is-selected .resize-handle {
+        opacity: 1;
+      }
+      .mm-viewport { touch-action: none; }
+    }
+    @media (max-width: 768px) {
+      .topbar {
+        padding: 8px 10px;
+        padding-top: max(8px, env(safe-area-inset-top));
+        gap: 8px;
+      }
+      .nav-tabs {
+        overflow-x: auto;
+        -webkit-overflow-scrolling: touch;
+        max-width: 100%;
+        flex-wrap: nowrap;
+        scrollbar-width: none;
+      }
+      .nav-tabs::-webkit-scrollbar { display: none; }
+      .nav-tab { padding: 6px 10px; font-size: 0.78rem; white-space: nowrap; }
+      .view-pane { padding: 8px; padding-bottom: max(12px, env(safe-area-inset-bottom)); }
+      .mm-layout, .dg-grid, .pl-grid { grid-template-columns: 1fr !important; }
+      .mm-viewport { min-height: 56vh; height: 56vh; touch-action: none; }
+      .dg-canvas-scroll { -webkit-overflow-scrolling: touch; max-height: 60vh; }
+      .files-mobile-toggle { display: inline-flex; }
+      .files-close-btn { display: inline-flex; }
+      .files-panel {
+        position: fixed;
+        top: 0;
+        left: 0;
+        bottom: 0;
+        width: min(300px, 84vw);
+        max-height: 100vh;
+        height: 100dvh;
+        border-radius: 0 12px 12px 0;
+        z-index: 100;
+        transform: translateX(-105%);
+        transition: transform 0.22s ease;
+        box-shadow: 0 12px 36px rgba(0, 0, 0, 0.35);
+      }
+      .files-panel.is-open { transform: translateX(0); }
+      .bt-kpis { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+      .bt-axis, .bt-track-row {
+        grid-template-columns: 1fr;
+        gap: 4px;
+      }
+      .bt-card, .bt-card-head, .bt-metrics {
+        flex-direction: column;
+        align-items: stretch;
+      }
+      .pl-slot-row, .pl-todo-card {
+        flex-direction: column;
+        align-items: stretch;
+      }
+      .row-2, .row-3 { grid-template-columns: 1fr; }
+      .bm-grid { grid-template-columns: 1fr; }
     }
 
     .mm-float-bar {
@@ -1217,7 +1754,8 @@ UNIFIED_APP_PAGE = r"""<!DOCTYPE html>
     .mm-chk-row.is-selected { border-color: var(--accent); background: var(--accent-soft); }
     .mm-chk-body { flex: 1; min-width: 0; }
     .mm-chk-title { font-weight: 600; font-size: 0.82rem; word-break: break-word; }
-    .mm-chk-row.is-done .mm-chk-title { text-decoration: line-through; opacity: 0.6; }
+    .mm-chk-row.is-done { background: var(--green-soft); border-left: 3px solid var(--green); }
+    .mm-chk-row.is-done .mm-chk-title { text-decoration: none; color: var(--text-secondary); opacity: 0.92; }
     .mm-chk-meta { font-size: 0.7rem; color: var(--muted); margin-top: 2px; display: flex; flex-wrap: wrap; gap: 4px; align-items: center; }
 
     /* =====================================================================
@@ -1234,11 +1772,11 @@ UNIFIED_APP_PAGE = r"""<!DOCTYPE html>
     }
     .dg-grid {
       display: grid;
-      grid-template-columns: minmax(0, 1.35fr) minmax(300px, 0.65fr);
+      grid-template-columns: 220px minmax(0, 1.35fr) minmax(290px, 0.65fr);
       gap: 12px;
       align-items: start;
     }
-    @media (max-width: 980px) { .dg-grid { grid-template-columns: 1fr; } }
+    @media (max-width: 1180px) { .dg-grid { grid-template-columns: 1fr; } }
     .dg-canvas-panel {
       background: #17181d;
       color: #f3eef3;
@@ -1396,19 +1934,117 @@ UNIFIED_APP_PAGE = r"""<!DOCTYPE html>
        ===================================================================== */
     .pl-top-strip {
       display: grid;
-      grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));
-      gap: 10px;
+      grid-template-columns: auto minmax(0, 1fr);
+      gap: 16px;
+      align-items: center;
+      background: linear-gradient(135deg, var(--surface) 0%, var(--surface-alt) 100%);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      padding: 14px 18px;
       margin-bottom: 12px;
+      box-shadow: var(--shadow-sm);
+    }
+    .pl-clock-wrap {
+      display: flex;
+      align-items: center;
+      gap: 16px;
+      padding-right: 16px;
+      border-right: 1px solid var(--border-subtle);
+    }
+    .pl-analog-svg {
+      width: 140px;
+      height: 140px;
+      flex-shrink: 0;
+      filter: drop-shadow(0 4px 12px rgba(15, 23, 42, 0.12));
+    }
+    .pl-clock-face { fill: var(--surface); stroke: var(--border); stroke-width: 2.5; }
+    .pl-clock-ring-bg { fill: none; stroke: var(--border-subtle); stroke-width: 4; }
+    .pl-clock-ring-prog { fill: none; stroke: var(--accent); stroke-width: 4; stroke-linecap: round; transform: rotate(-90deg); transform-origin: 80px 80px; transition: stroke-dashoffset 0.5s ease; }
+    .pl-clock-num { fill: var(--text); font-size: 11px; font-weight: 700; text-anchor: middle; dominant-baseline: central; font-family: var(--font-mono); }
+    .pl-clock-tick { stroke: var(--muted); stroke-linecap: round; }
+    .pl-hand-hour { stroke: var(--text); stroke-width: 4.5; stroke-linecap: round; }
+    .pl-hand-min { stroke: var(--text-secondary); stroke-width: 3; stroke-linecap: round; }
+    .pl-hand-sec { stroke: var(--accent); stroke-width: 1.8; stroke-linecap: round; }
+    .pl-clock-hub { fill: var(--accent); stroke: var(--surface); stroke-width: 2; }
+    .pl-digital-block { display: grid; gap: 3px; min-width: 138px; }
+    .pl-digital-time {
+      font-size: 1.75rem;
+      font-weight: 800;
+      font-family: var(--font-mono);
+      letter-spacing: -0.02em;
+      line-height: 1.1;
+      color: var(--text);
+    }
+    .pl-digital-date { font-size: 0.82rem; font-weight: 600; color: var(--text-secondary); }
+    .pl-digital-tz { font-size: 0.72rem; color: var(--muted); }
+    .pl-day-pct {
+      margin-top: 4px;
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      font-size: 0.71rem;
+      font-weight: 600;
+      color: var(--accent);
+      background: var(--accent-soft);
+      padding: 2px 8px;
+      border-radius: 999px;
+      width: fit-content;
+    }
+    .pl-hero-kpis {
+      display: grid;
+      grid-template-columns: repeat(4, minmax(0, 1fr));
+      gap: 10px;
     }
     .pl-kpi {
       background: var(--surface);
       border: 1px solid var(--border);
       border-radius: 10px;
-      padding: 10px 14px;
+      padding: 11px 13px;
       border-left: 3px solid var(--accent);
+      display: flex;
+      flex-direction: column;
+      justify-content: space-between;
+      gap: 4px;
     }
-    .pl-kpi strong { display: block; font-size: 1.35rem; font-family: var(--font-mono); }
-    .pl-kpi span { font-size: 0.74rem; color: var(--muted); }
+    .pl-kpi.kpi-live { border-left-color: var(--teal); }
+    .pl-kpi.kpi-done { border-left-color: var(--green); }
+    .pl-kpi.kpi-rem { border-left-color: var(--amber); }
+    .pl-kpi-label {
+      font-size: 0.68rem;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 0.05em;
+      color: var(--muted);
+    }
+    .pl-kpi strong { display: block; font-size: 1.18rem; font-family: var(--font-mono); line-height: 1.2; word-break: break-word; }
+    .pl-kpi span { font-size: 0.73rem; color: var(--muted); }
+    .pl-kpi-bar {
+      height: 5px;
+      background: var(--border-subtle);
+      border-radius: 999px;
+      overflow: hidden;
+      margin-top: 3px;
+    }
+    .pl-kpi-bar > i {
+      display: block;
+      height: 100%;
+      width: 0%;
+      background: var(--accent);
+      border-radius: 999px;
+      transition: width 0.3s ease;
+    }
+    .pl-kpi.kpi-done .pl-kpi-bar > i { background: var(--green); }
+    @media (max-width: 1180px) {
+      .pl-top-strip { grid-template-columns: 1fr; }
+      .pl-clock-wrap { border-right: none; border-bottom: 1px solid var(--border-subtle); padding-right: 0; padding-bottom: 12px; }
+      .pl-hero-kpis { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    }
+    @media (max-width: 768px) {
+      .pl-top-strip { padding: 12px; gap: 12px; }
+      .pl-analog-svg { width: 112px; height: 112px; }
+      .pl-digital-time { font-size: 1.38rem; }
+      .pl-hero-kpis { grid-template-columns: 1fr; }
+    }
     .pl-alerts { display: grid; gap: 8px; margin-bottom: 12px; }
     .pl-alerts:empty { display: none; }
     .pl-alert {
@@ -1432,20 +2068,93 @@ UNIFIED_APP_PAGE = r"""<!DOCTYPE html>
     @media (max-width: 980px) { .pl-grid { grid-template-columns: 1fr; } }
     .pl-left, .pl-right { display: grid; gap: 12px; }
     .pl-card { padding: 12px 14px; display: grid; gap: 10px; }
-    .pl-todo-list { display: grid; gap: 8px; max-height: 460px; overflow-y: auto; }
+    .pl-todo-list { display: grid; gap: 5px; max-height: none; overflow-y: visible; }
     .pl-todo {
       border: 1px solid var(--border);
-      border-radius: 8px;
-      padding: 9px 10px;
+      border-radius: 7px;
+      padding: 6px 8px;
       background: var(--bg);
       display: grid;
-      gap: 6px;
+      gap: 3px;
     }
-    .pl-todo.is-done { opacity: 0.65; }
+    .pl-todo.is-done {
+      background: var(--green-soft);
+      border-color: var(--green);
+      border-left: 4px solid var(--green);
+      opacity: 0.95;
+    }
+    .pl-todo.is-done .pl-todo-title {
+      text-decoration: none;
+      color: var(--text);
+    }
+    .pl-done-badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 3px;
+      padding: 1px 6px;
+      border-radius: 999px;
+      font-size: 0.66rem;
+      font-weight: 700;
+      background: var(--green);
+      color: #fff;
+      flex-shrink: 0;
+    }
+    .pl-done-group {
+      margin-top: 6px;
+      border: 1px solid var(--border-subtle);
+      border-radius: 8px;
+      background: var(--surface-alt);
+      overflow: hidden;
+    }
+    .pl-done-group > summary {
+      list-style: none;
+      cursor: pointer;
+      padding: 7px 10px;
+      font-size: 0.76rem;
+      font-weight: 700;
+      color: var(--green);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      user-select: none;
+    }
+    .pl-done-group > summary::-webkit-details-marker { display: none; }
+    .pl-done-group > summary::after { content: "▸"; font-size: 0.78rem; transition: transform 0.15s; }
+    .pl-done-group[open] > summary::after { transform: rotate(90deg); }
+    .pl-done-group-body {
+      display: grid;
+      gap: 5px;
+      padding: 0 6px 6px;
+    }
     .pl-todo.is-picking { border-color: var(--accent); background: var(--accent-soft); }
-    .pl-todo-head { display: flex; align-items: flex-start; gap: 8px; }
+    .pl-todo-head { display: flex; align-items: center; gap: 6px; min-width: 0; }
+    .pl-todo-head input[type="checkbox"] { margin: 0; flex-shrink: 0; }
+    .pl-todo-title {
+      font-size: 0.82rem;
+      font-weight: 600;
+      line-height: 1.25;
+      flex: 1;
+      min-width: 0;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    .pl-todo-when {
+      font-size: 0.71rem;
+      font-family: var(--font-mono);
+      color: var(--text-secondary);
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 5px;
+    }
+    .pl-todo-when.is-am { color: var(--text-secondary); }
+    .pl-todo-when.is-pm { color: var(--text-secondary); }
+    .pl-todo-latest { font-size: 0.7rem; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .pl-todo-actions { display: flex; flex-wrap: wrap; gap: 4px; align-items: center; }
+    .pl-todo-actions .btn-xs { padding: 2px 6px; font-size: 0.68rem; line-height: 1.3; min-height: 0; }
+    .pl-todo .pill { padding: 1px 6px; font-size: 0.66rem; }
     .pl-todo-title { font-weight: 600; font-size: 0.88rem; flex: 1; word-break: break-word; }
-    .pl-todo.is-done .pl-todo-title { text-decoration: line-through; }
     .pl-todo-meta { display: flex; flex-wrap: wrap; gap: 4px; align-items: center; }
     .pl-todo-actions { display: flex; flex-wrap: wrap; gap: 5px; }
     .dur-stepper { display: flex; gap: 4px; align-items: center; }
@@ -1713,21 +2422,27 @@ UNIFIED_APP_PAGE = r"""<!DOCTYPE html>
       </nav>
 
       <div class="topbar-right">
+        <button type="button" id="sync-pill" class="sync-pill" data-state="loading" onclick="syncNow()" title="SQLite workspace sync status — click to check for updates">
+          <span class="sync-dot"></span><span id="sync-pill-text">Sync…</span>
+        </button>
         <select id="themeSelect" class="theme-sel" onchange="setTheme(this.value)" aria-label="Color theme">
           <option value="light">Light</option>
           <option value="warm">Warm Linen</option>
           <option value="dark">Dark Slate</option>
         </select>
         <button type="button" class="top-btn" id="btn-desktop-alerts" onclick="enableDesktopAlerts()">Enable Alerts</button>
+        <button type="button" class="top-btn" id="btn-logout" onclick="tsLogout()" hidden title="Sign out of Task Studio">Log out</button>
       </div>
     </header>
 
     <!-- ==================== VIEW 1: MIND MAP ==================== -->
     <section id="view-mindmap" class="view-pane">
       <div class="mm-layout">
+        <aside class="panel files-panel" data-files-panel aria-label="Mind map and diagram files"></aside>
         <div class="panel mm-canvas-panel">
           <div class="mm-toolbar">
             <div class="mm-toolbar-group">
+              <button type="button" class="btn btn-sm files-mobile-toggle" onclick="fsToggleDrawer()" title="Open saved files">Files</button>
               <button type="button" class="btn btn-sm" onclick="mmOpenNewModal()" title="Create a new mind map from a template">+ New Mind Map</button>
               <button type="button" class="btn btn-primary btn-sm" onclick="mmAddChild()">+ Subtopic <span class="kbd">Tab</span></button>
               <button type="button" class="btn btn-sm" onclick="mmAddSibling()">+ Sibling <span class="kbd">Enter</span></button>
@@ -1872,6 +2587,7 @@ UNIFIED_APP_PAGE = r"""<!DOCTYPE html>
             <div style="font-size:0.78rem; color:var(--muted);">Double-click any box to edit at <strong>full length &amp; breadth</strong>. Drag the bottom-right corner to resize.</div>
           </div>
           <div style="display:flex; flex-wrap:wrap; gap:6px; align-items:center;">
+            <button type="button" class="btn btn-sm files-mobile-toggle" onclick="fsToggleDrawer()" title="Open saved files">Files</button>
             <button type="button" class="btn btn-primary btn-sm" onclick="dgAddNode('block')">+ Block</button>
             <button type="button" class="btn btn-sm" onclick="dgAddNode('component')">+ Component</button>
             <button type="button" class="btn btn-sm" onclick="dgAddNode('decision')">+ Decision</button>
@@ -1889,6 +2605,7 @@ UNIFIED_APP_PAGE = r"""<!DOCTYPE html>
         </div>
 
         <div class="dg-grid">
+          <aside class="panel files-panel" data-files-panel aria-label="Mind map and diagram files"></aside>
           <div class="panel dg-canvas-panel">
             <div style="display:flex; justify-content:space-between; align-items:center; gap:8px; flex-wrap:wrap;">
               <strong style="font-size:0.86rem;">Canvas</strong>
@@ -1965,15 +2682,56 @@ UNIFIED_APP_PAGE = r"""<!DOCTYPE html>
     <!-- ==================== VIEW 3: TIME PLANNER ==================== -->
     <section id="view-planner" class="view-pane" hidden>
       <div class="pl-top-strip">
-        <div class="pl-kpi"><strong id="pl-kpi-clock">--:--:--</strong><span id="pl-kpi-next">Local time</span></div>
-        <div class="pl-kpi"><strong id="pl-kpi-tasks">0 / 0</strong><span id="pl-kpi-tasks-sub">Tasks completed</span></div>
-        <div class="pl-kpi"><strong id="pl-kpi-blocked">0.0 hrs</strong><span id="pl-kpi-blocked-sub">0 of 48 slots reserved</span></div>
-        <div class="pl-kpi">
-          <strong id="pl-kpi-rems">0 armed</strong>
-          <div style="display:flex; gap:5px; margin-top:4px;">
-            <button type="button" class="btn btn-xs" id="pl-sound-btn" onclick="plToggleSound()">Sound: On</button>
-            <button type="button" class="btn btn-xs" onclick="plTestAlert()">Test Chime</button>
-            <button type="button" class="btn btn-xs" onclick="plExportCsv()">CSV</button>
+        <div class="pl-clock-wrap">
+          <svg class="pl-analog-svg" viewBox="0 0 160 160" aria-label="Live analog clock">
+            <circle class="pl-clock-ring-bg" cx="80" cy="80" r="74"></circle>
+            <circle id="pl-clock-day-arc" class="pl-clock-ring-prog" cx="80" cy="80" r="74" stroke-dasharray="464.96" stroke-dashoffset="464.96"></circle>
+            <circle class="pl-clock-face" cx="80" cy="80" r="66"></circle>
+            <g id="pl-clock-ticks"></g>
+            <text class="pl-clock-num" x="80" y="29">12</text>
+            <text class="pl-clock-num" x="131" y="80">3</text>
+            <text class="pl-clock-num" x="80" y="131">6</text>
+            <text class="pl-clock-num" x="29" y="80">9</text>
+            <line id="pl-hand-hour" class="pl-hand-hour" x1="80" y1="80" x2="80" y2="45"></line>
+            <line id="pl-hand-min" class="pl-hand-min" x1="80" y1="80" x2="80" y2="30"></line>
+            <line id="pl-hand-sec" class="pl-hand-sec" x1="80" y1="92" x2="80" y2="24"></line>
+            <circle class="pl-clock-hub" cx="80" cy="80" r="4.5"></circle>
+          </svg>
+          <div class="pl-digital-block">
+            <div class="pl-digital-time" id="pl-kpi-clock">--:--:--</div>
+            <div class="pl-digital-date" id="pl-kpi-date">--</div>
+            <div class="pl-digital-tz" id="pl-kpi-tz">Local time</div>
+            <div class="pl-day-pct" id="pl-kpi-day-pct">Day 0% complete</div>
+          </div>
+        </div>
+
+        <div class="pl-hero-kpis">
+          <div class="pl-kpi kpi-live">
+            <div class="pl-kpi-label">Now / Next Up</div>
+            <strong id="pl-kpi-now-title" style="font-size:0.96rem; font-family:inherit;">Clear schedule</strong>
+            <span id="pl-kpi-next">No upcoming tasks today</span>
+          </div>
+          <div class="pl-kpi kpi-done">
+            <div class="pl-kpi-label">Tasks Completed</div>
+            <strong id="pl-kpi-tasks">0 / 0</strong>
+            <span id="pl-kpi-tasks-sub">Tasks completed</span>
+            <div class="pl-kpi-bar"><i id="pl-kpi-tasks-bar"></i></div>
+          </div>
+          <div class="pl-kpi">
+            <div class="pl-kpi-label">Time Blocked</div>
+            <strong id="pl-kpi-blocked">0.0 hrs</strong>
+            <span id="pl-kpi-blocked-sub">0 of 48 slots reserved</span>
+            <div class="pl-kpi-bar"><i id="pl-kpi-blocked-bar"></i></div>
+          </div>
+          <div class="pl-kpi kpi-rem">
+            <div class="pl-kpi-label">Reminders &amp; Actions</div>
+            <strong id="pl-kpi-rems">0 armed</strong>
+            <div style="display:flex; flex-wrap:wrap; gap:5px; margin-top:4px;">
+              <button type="button" class="btn btn-xs" id="pl-sound-btn" onclick="plToggleSound()">Sound: On</button>
+              <button type="button" class="btn btn-xs" onclick="plTestAlert()">Test Chime</button>
+              <button type="button" class="btn btn-xs" onclick="plExportCsv()">CSV</button>
+              <button type="button" class="btn btn-xs" onclick="plExportIcs()" title="Export scheduled tasks as .ics for Google Calendar, Apple Calendar, or Outlook">Export .ics</button>
+            </div>
           </div>
         </div>
       </div>
@@ -2552,6 +3310,7 @@ UNIFIED_APP_PAGE = r"""<!DOCTYPE html>
 
   <div id="ctx-menu" class="ctx-menu" role="menu"></div>
   <div id="toast" class="toast"></div>
+  <div id="files-backdrop" class="files-backdrop" onclick="fsCloseDrawer()"></div>
 
   <script>
     (function () {
@@ -2643,12 +3402,11 @@ UNIFIED_APP_PAGE = r"""<!DOCTYPE html>
         return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
       }
       function slotTime(s) {
-        const m = s * 30;
-        return `${String(Math.floor(m / 60)).padStart(2, '0')}:${String(m % 60).padStart(2, '0')}`;
+        return formatSlot12(s);
       }
       function slotRange(s, span = 1) {
         const e = Math.min(48, s + span);
-        return `${slotTime(s)}–${e === 48 ? '24:00' : slotTime(e)}`;
+        return `${formatSlot12(s)}–${formatSlot12(e)}`;
       }
       function dateMs(dateStr, minsFromMidnight) {
         const [y, m, d] = dateStr.split('-').map(Number);
@@ -2755,38 +3513,193 @@ UNIFIED_APP_PAGE = r"""<!DOCTYPE html>
       };
 
       let saveTimer = null;
+      let wsVersion = 0;
+      let wsHydrated = false;
+      let wsSaveInFlight = false;
+      let wsHadLocalData = false;
+
+      function setSyncPill(state, text, title) {
+        const pill = document.getElementById('sync-pill');
+        const label = document.getElementById('sync-pill-text');
+        if (!pill || !label) return;
+        pill.dataset.state = state;
+        label.textContent = text;
+        if (title) pill.title = title;
+      }
+
+      function serializeWs() {
+        return {
+          map: ws.map,
+          diagram: ws.diagram,
+          batches: ws.batches,
+          planner: ws.planner
+        };
+      }
+
+      function applyWsPayload(parsed) {
+        if (!parsed || typeof parsed !== 'object') return;
+        if (parsed.map?.rootId && parsed.map?.nodes) ws.map = parsed.map;
+        if (parsed.diagram?.nodes) ws.diagram = parsed.diagram;
+        if (Array.isArray(parsed.batches)) ws.batches = parsed.batches;
+        if (parsed.planner) {
+          ws.planner = {
+            ...ws.planner,
+            ...parsed.planner,
+            settings: { ...ws.planner.settings, ...(parsed.planner.settings || {}) }
+          };
+        }
+      }
+
+      function writeLocalCache() {
+        try { localStorage.setItem(WORKSPACE_KEY, JSON.stringify(serializeWs())); } catch (_) {}
+      }
+
+      function isUserActivelyEditing() {
+        if (typeof mmEditId !== 'undefined' && mmEditId) return true;
+        if (typeof dgEditId !== 'undefined' && dgEditId) return true;
+        const el = document.activeElement;
+        if (el && ['INPUT', 'TEXTAREA', 'SELECT'].includes(el.tagName)) return true;
+        if (document.querySelector('dialog[open]')) return true;
+        if (document.querySelector('.modal-backdrop.is-open, .modal.is-open')) return true;
+        return false;
+      }
+
+      function renderAfterSync(fitMap) {
+        const tzEl = document.getElementById('tz-date');
+        if (tzEl && ws.planner?.selectedDate) tzEl.value = ws.planner.selectedDate;
+        if (!ws.map?.nodes || !ws.map.nodes[mmSelId]) {
+          mmSelId = ws.map?.rootId || null;
+        }
+        updateNavCounts();
+        if (ws.activeView === 'mindmap') {
+          mmRenderAll();
+          if (fitMap) mmFitView();
+        } else if (ws.activeView === 'diagrams') {
+          dgRenderAll();
+        } else if (ws.activeView === 'planner') {
+          plRenderAll();
+        } else if (ws.activeView === 'batches') {
+          btRender();
+        }
+      }
+
+      async function pushWsToServer() {
+        if (!wsHydrated) return;
+        wsSaveInFlight = true;
+        setSyncPill('saving', 'Saving…', 'Saving workspace to SQLite…');
+        try {
+          const res = await fetch('/api/workspace', {
+            method: 'PUT',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(serializeWs())
+          });
+          if (!res.ok) throw new Error('HTTP ' + res.status);
+          const out = await res.json();
+          if (typeof out.version === 'number') wsVersion = out.version;
+          writeLocalCache();
+          setSyncPill('synced', `Synced v${wsVersion}`, `Saved to SQLite at ${out.updated_at || new Date().toLocaleTimeString()}`);
+        } catch (_) {
+          setSyncPill('offline', 'Local only', 'Could not reach SQLite server — changes cached locally.');
+        } finally {
+          wsSaveInFlight = false;
+        }
+      }
+
       function saveWs() {
+        writeLocalCache();
+        if (!wsHydrated) return;
         clearTimeout(saveTimer);
         saveTimer = setTimeout(() => {
-          try { localStorage.setItem(WORKSPACE_KEY, JSON.stringify(ws)); } catch (_) {}
-        }, 120);
+          saveTimer = null;
+          pushWsToServer();
+        }, 180);
       }
+
       function loadWs() {
+        wsHadLocalData = false;
         try {
           const raw = localStorage.getItem(WORKSPACE_KEY);
           if (raw) {
-            const parsed = JSON.parse(raw);
-            if (parsed?.map?.rootId && parsed?.map?.nodes) ws.map = parsed.map;
-            if (parsed?.diagram?.nodes) ws.diagram = parsed.diagram;
-            if (Array.isArray(parsed?.batches)) ws.batches = parsed.batches;
-            if (parsed?.planner) ws.planner = { ...ws.planner, ...parsed.planner, settings: { ...ws.planner.settings, ...(parsed.planner.settings || {}) } };
+            applyWsPayload(JSON.parse(raw));
+            wsHadLocalData = true;
           } else {
             // Seamlessly migrate legacy standalone app keys if present
             const oldMm = localStorage.getItem('todo-brainstorming-mind-map-state-v1');
             if (oldMm) {
               const p = JSON.parse(oldMm);
-              if (p?.map?.rootId) ws.map = p.map;
-              if (p?.diagram?.nodes) ws.diagram = p.diagram;
+              if (p?.map?.rootId) { ws.map = p.map; wsHadLocalData = true; }
+              if (p?.diagram?.nodes) { ws.diagram = p.diagram; wsHadLocalData = true; }
             }
             const oldPl = localStorage.getItem('todo-30-minute-time-blocker-reminders-state-v1');
             if (oldPl) {
               const p = JSON.parse(oldPl);
-              if (Array.isArray(p?.todos)) ws.planner.todos = p.todos;
-              if (p?.blocks) ws.planner.blocks = p.blocks;
+              if (Array.isArray(p?.todos)) { ws.planner.todos = p.todos; wsHadLocalData = true; }
+              if (p?.blocks) { ws.planner.blocks = p.blocks; wsHadLocalData = true; }
             }
           }
         } catch (_) {}
       }
+
+      async function loadWsFromServer() {
+        try {
+          const res = await fetch('/api/workspace', { cache: 'no-store' });
+          if (!res.ok) throw new Error('HTTP ' + res.status);
+          const payload = await res.json();
+          if (payload.exists && payload.data) {
+            applyWsPayload(payload.data);
+            wsVersion = payload.version || 1;
+            writeLocalCache();
+            wsHydrated = true;
+            renderAfterSync(true);
+            setSyncPill('synced', `Synced v${wsVersion}`, `Loaded from SQLite (${payload.updated_at || ''})`);
+          } else {
+            wsHydrated = true;
+            if (wsHadLocalData) {
+              await pushWsToServer();
+            } else {
+              setSyncPill('synced', 'Synced v0', 'SQLite workspace ready — first change will save to server.');
+            }
+          }
+        } catch (_) {
+          wsHydrated = true;
+          setSyncPill('offline', 'Offline', 'SQLite server unreachable — using local browser cache.');
+        }
+      }
+
+      async function pollWsVersion(force) {
+        if (!wsHydrated || wsSaveInFlight || saveTimer) return;
+        if (!force && (document.hidden || isUserActivelyEditing())) return;
+        try {
+          const res = await fetch('/api/workspace/version', { cache: 'no-store' });
+          if (!res.ok) return;
+          const info = await res.json();
+          if (info.exists && typeof info.version === 'number' && info.version > wsVersion) {
+            const full = await fetch('/api/workspace', { cache: 'no-store' });
+            if (!full.ok) return;
+            const payload = await full.json();
+            if (payload.exists && payload.data) {
+              applyWsPayload(payload.data);
+              wsVersion = payload.version || info.version;
+              writeLocalCache();
+              renderAfterSync(false);
+              setSyncPill('synced', `Synced v${wsVersion}`, `Updated from SQLite (${payload.updated_at || ''})`);
+              showToast(`Synced latest changes (v${wsVersion})`);
+            }
+          } else if (force && info.exists) {
+            setSyncPill('synced', `Synced v${wsVersion}`, `Up to date (${info.updated_at || ''})`);
+          }
+        } catch (_) {}
+      }
+
+      window.syncNow = function () {
+        if (saveTimer) {
+          clearTimeout(saveTimer);
+          saveTimer = null;
+          pushWsToServer();
+        } else {
+          pollWsVersion(true);
+        }
+      };
 
       // Theme & Top Navigation
       window.setTheme = function (theme) {
@@ -2806,8 +3719,8 @@ UNIFIED_APP_PAGE = r"""<!DOCTYPE html>
           btn.classList.toggle('is-active', btn.dataset.view === view);
         });
         if (location.hash !== `#${view}`) history.replaceState(null, '', `#${view}`);
-        if (view === 'mindmap') { mmRenderAll(); }
-        if (view === 'diagrams') { dgRenderAll(); }
+        if (view === 'mindmap') { mmRenderAll(); fsRenderPanels(); }
+        if (view === 'diagrams') { dgRenderAll(); fsRenderPanels(); }
         if (view === 'planner') { plRenderAll(); }
         if (view === 'batches') { btRender(); }
         if (view === 'bookmarks') { bmRender(); }
@@ -3198,7 +4111,7 @@ UNIFIED_APP_PAGE = r"""<!DOCTYPE html>
           handle.className = 'resize-handle';
           handle.title = 'Drag to resize box';
           handle.draggable = false;
-          handle.onmousedown = e => {
+          handle.onpointerdown = e => {
             e.stopPropagation();
             e.preventDefault();
             mmPushUndo();
@@ -3220,13 +4133,15 @@ UNIFIED_APP_PAGE = r"""<!DOCTYPE html>
               }
             };
             const onUp = () => {
-              window.removeEventListener('mousemove', onMove);
-              window.removeEventListener('mouseup', onUp);
+              window.removeEventListener('pointermove', onMove);
+              window.removeEventListener('pointerup', onUp);
+              window.removeEventListener('pointercancel', onUp);
               mmRenderAll();
               saveWs();
             };
-            window.addEventListener('mousemove', onMove);
-            window.addEventListener('mouseup', onUp);
+            window.addEventListener('pointermove', onMove);
+            window.addEventListener('pointerup', onUp);
+            window.addEventListener('pointercancel', onUp);
           };
           el.appendChild(handle);
           container.appendChild(el);
@@ -3731,10 +4646,11 @@ UNIFIED_APP_PAGE = r"""<!DOCTYPE html>
         copyText(txt, 'AI prompt copied — paste into Gemini!');
       };
 
-      window.mmExportMd = function () {
-        const root = mmNode(ws.map.rootId);
-        const fname = promptSaveFileName('Save mind map as (.md):', slugFileName(root?.title, 'mindmap'), '.md');
-        if (!fname) return;
+      let mmCurrentFile = '';
+      let dgCurrentFile = '';
+      let wsFiles = { mindmaps: [], diagrams: [] };
+
+      function mmBuildMarkdown() {
         const lines = [];
         const walk = (id, d) => {
           const n = mmNode(id); if (!n) return;
@@ -3744,40 +4660,11 @@ UNIFIED_APP_PAGE = r"""<!DOCTYPE html>
           n.children.forEach(c => walk(c, d + 1));
         };
         walk(ws.map.rootId, 0);
-        const a = document.createElement('a');
-        a.href = URL.createObjectURL(new Blob([lines.join('\n')], { type: 'text/markdown' }));
-        a.download = fname;
-        a.click();
-        showToast(`Saved "${fname}"`);
-      };
-      function relinkMapWithPlanner(nodes) {
-        let linked = 0;
-        const byTitle = new Map();
-        for (const n of Object.values(nodes)) {
-          const key = String(n.title || '').trim().toLowerCase();
-          if (key && !byTitle.has(key)) byTitle.set(key, n);
-        }
-        for (const t of ws.planner.todos) {
-          let target = (t.sourceNodeId && nodes[t.sourceNodeId]) ? nodes[t.sourceNodeId] : null;
-          if (!target && t.title) {
-            const key = String(t.title).trim().toLowerCase();
-            target = byTitle.get(key) || null;
-          }
-          if (target) {
-            t.sourceNodeId = target.id;
-            target.kind = 'todo';
-            target.done = !!t.done;
-            target.finalized = true;
-            linked++;
-          }
-        }
-        return linked;
+        return lines.join('\n');
       }
-      window.mmImportMd = async function (input) {
-        const file = input.files?.[0]; if (!file) return;
-        const text = await file.text();
-        const lines = text.replace(/\r\n?/g, '\n').split('\n').filter(l => l.trim());
-        if (!lines.length) return;
+      function mmLoadFromMarkdown(text, fileName) {
+        const lines = String(text || '').replace(/\r\n?/g, '\n').split('\n').filter(l => l.trim());
+        if (!lines.length) { showToast('Markdown file is empty'); return; }
         const extractMeta = (s) => {
           const mm = s.match(/\s*<!--\s*mm:id=([a-zA-Z0-9_-]+)(?:\|final=(1))?\s*-->\s*$/);
           return mm ? { clean: s.slice(0, mm.index).trim(), id: mm[1], finalized: mm[2] === '1' } : { clean: s.trim(), id: null, finalized: false };
@@ -3809,9 +4696,216 @@ UNIFIED_APP_PAGE = r"""<!DOCTYPE html>
         const linked = relinkMapWithPlanner(nodes);
         mmPushUndo();
         ws.map = { rootId, layoutMode: 'balanced', nodes };
-        mmSelId = rootId; input.value = '';
+        mmSelId = rootId;
+        mmCurrentFile = fileName || '';
         mmRenderAll(); mmFitView(); saveWs();
-        showToast(linked ? `Opened ${file.name} (synced ${linked} task(s) with Time Planner)` : `Opened ${file.name}`);
+        fsRenderPanels();
+        showToast(linked ? `Opened ${fileName} (synced ${linked} task(s) with Time Planner)` : `Opened ${fileName}`);
+      }
+      async function fsSaveServerFile(kind, name, content) {
+        try {
+          const res = await fetch('/api/files/save', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ kind, name, content })
+          });
+          if (!res.ok) return false;
+          await fsLoadFiles();
+          return true;
+        } catch (_) {
+          return false;
+        }
+      }
+      window.fsLoadFiles = async function () {
+        try {
+          const res = await fetch('/api/files');
+          if (!res.ok) return;
+          const data = await res.json();
+          wsFiles = {
+            mindmaps: Array.isArray(data.mindmaps) ? data.mindmaps : [],
+            diagrams: Array.isArray(data.diagrams) ? data.diagrams : []
+          };
+          fsRenderPanels();
+        } catch (_) {}
+      };
+      window.fsRenderPanels = function () {
+        const panels = document.querySelectorAll('[data-files-panel]');
+        if (!panels.length) return;
+        const mmRows = wsFiles.mindmaps.length
+          ? wsFiles.mindmaps.map(f => {
+              const active = mmCurrentFile === f.name && ws.activeView === 'mindmap';
+              return `<div class="file-row${active ? ' is-active' : ''}" title="${esc(f.name)}" onclick="fsOpenMindMap('${esc(f.name)}','${esc(f.loc)}')">
+                <span style="font-size:0.8rem;">🧠</span>
+                <span class="file-row-name">${esc(f.name)}</span>
+                ${f.loc === 'root' ? '<span class="file-row-badge">root</span>' : ''}
+                <button type="button" class="file-row-del" title="Delete file" onclick="fsDeleteFile('mindmap','${esc(f.name)}','${esc(f.loc)}',event)">×</button>
+              </div>`;
+            }).join('')
+          : `<div class="files-empty">No .md files yet. Click <strong>Save</strong> to save current map.</div>`;
+
+        const dgRows = wsFiles.diagrams.length
+          ? wsFiles.diagrams.map(f => {
+              const active = dgCurrentFile === f.name && ws.activeView === 'diagrams';
+              return `<div class="file-row${active ? ' is-active' : ''}" title="${esc(f.name)}" onclick="fsOpenDiagram('${esc(f.name)}','${esc(f.loc)}')">
+                <span style="font-size:0.8rem;">📐</span>
+                <span class="file-row-name">${esc(f.name)}</span>
+                <button type="button" class="file-row-del" title="Delete file" onclick="fsDeleteFile('diagram','${esc(f.name)}','${esc(f.loc)}',event)">×</button>
+              </div>`;
+            }).join('')
+          : `<div class="files-empty">No diagram files yet. Click <strong>Save</strong> in Diagrams.</div>`;
+
+        const html = `
+          <div class="files-head">
+            <strong style="font-size:0.84rem;">Files</strong>
+            <div style="display:flex; gap:4px; align-items:center;">
+              <button type="button" class="btn btn-xs" onclick="fsLoadFiles()" title="Refresh file list">↻</button>
+              <button type="button" class="btn btn-xs files-close-btn" onclick="fsCloseDrawer()" title="Close files">×</button>
+            </div>
+          </div>
+          <div class="files-body">
+            <div class="files-sec">
+              <div class="files-sec-head">
+                <span class="files-sec-title">Mind Maps (.md)</span>
+                <button type="button" class="btn btn-xs btn-primary" onclick="fsSaveCurrentMindMap()">Save</button>
+              </div>
+              <div class="files-list">${mmRows}</div>
+            </div>
+            <div class="files-sec">
+              <div class="files-sec-head">
+                <span class="files-sec-title">Diagrams</span>
+                <button type="button" class="btn btn-xs" onclick="fsSaveCurrentDiagram('.json')">Save</button>
+              </div>
+              <div class="files-list">${dgRows}</div>
+            </div>
+          </div>
+        `;
+        panels.forEach(p => { p.innerHTML = html; });
+      };
+      window.fsSaveCurrentMindMap = async function () {
+        const root = mmNode(ws.map.rootId);
+        const defBase = mmCurrentFile ? mmCurrentFile.replace(/\.(md|markdown|txt)$/i, '') : slugFileName(root?.title, 'mindmap');
+        const fname = promptSaveFileName('Save mind map to library (.md):', defBase, '.md');
+        if (!fname) return;
+        const ok = await fsSaveServerFile('mindmap', fname, mmBuildMarkdown());
+        if (ok) { mmCurrentFile = fname; fsRenderPanels(); showToast(`Saved "${fname}" to Mind Maps`); }
+        else showToast('Could not save file to server');
+      };
+      window.fsSaveCurrentDiagram = async function (ext = '.json') {
+        const defBase = dgCurrentFile ? dgCurrentFile.replace(/\.(json|mmd)$/i, '') : 'design-diagram';
+        const fname = promptSaveFileName(`Save diagram to library (${ext}):`, defBase, ext);
+        if (!fname) return;
+        dgSyncCode();
+        const content = ext === '.mmd' ? (ws.diagram.mermaidCode || dgSerialize()) : JSON.stringify(ws.diagram, null, 2);
+        const ok = await fsSaveServerFile('diagram', fname, content);
+        if (ok) { dgCurrentFile = fname; fsRenderPanels(); showToast(`Saved "${fname}" to Diagrams`); }
+        else showToast('Could not save diagram to server');
+      };
+      window.fsOpenMindMap = async function (name, loc = 'folder') {
+        try {
+          const res = await fetch(`/api/files/read?kind=mindmap&name=${encodeURIComponent(name)}&loc=${encodeURIComponent(loc)}`);
+          if (!res.ok) { showToast('Could not open mind map file'); return; }
+          const data = await res.json();
+          if (ws.activeView !== 'mindmap') switchView('mindmap');
+          mmLoadFromMarkdown(data.content || '', data.name || name);
+        } catch (_) {
+          showToast('Could not open mind map file');
+        }
+      };
+      window.fsOpenDiagram = async function (name, loc = 'folder') {
+        try {
+          const res = await fetch(`/api/files/read?kind=diagram&name=${encodeURIComponent(name)}&loc=${encodeURIComponent(loc)}`);
+          if (!res.ok) { showToast('Could not open diagram file'); return; }
+          const data = await res.json();
+          if (ws.activeView !== 'diagrams') switchView('diagrams');
+          if (name.toLowerCase().endsWith('.mmd')) {
+            document.getElementById('dg-mermaid').value = data.content || '';
+            dgImportMermaid();
+            dgCurrentFile = data.name || name;
+            fsRenderPanels();
+            showToast(`Opened "${dgCurrentFile}"`);
+          } else {
+            const parsed = JSON.parse(data.content || '{}');
+            if (!parsed || !Array.isArray(parsed.nodes) || !Array.isArray(parsed.edges)) {
+              showToast('Invalid diagram JSON file');
+              return;
+            }
+            dgPushUndo();
+            ws.diagram = {
+              direction: parsed.direction || 'LR',
+              nodes: parsed.nodes,
+              edges: parsed.edges,
+              mermaidCode: parsed.mermaidCode || ''
+            };
+            dgSelId = ws.diagram.nodes[0]?.id || null;
+            dgEditId = null;
+            dgCurrentFile = data.name || name;
+            dgSyncCode(); dgRenderAll(); saveWs();
+            fsRenderPanels();
+            showToast(`Opened "${dgCurrentFile}"`);
+          }
+        } catch (_) {
+          showToast('Could not open diagram file');
+        }
+      };
+      window.fsDeleteFile = async function (kind, name, loc, evt) {
+        if (evt) evt.stopPropagation();
+        if (!confirm(`Delete "${name}" from ${kind === 'mindmap' ? 'Mind Maps' : 'Diagrams'}?`)) return;
+        try {
+          const res = await fetch(`/api/files?kind=${encodeURIComponent(kind)}&name=${encodeURIComponent(name)}&loc=${encodeURIComponent(loc)}`, { method: 'DELETE' });
+          if (res.ok) {
+            if (kind === 'mindmap' && mmCurrentFile === name) mmCurrentFile = '';
+            if (kind === 'diagram' && dgCurrentFile === name) dgCurrentFile = '';
+            await fsLoadFiles();
+            showToast(`Deleted "${name}"`);
+          }
+        } catch (_) {
+          showToast('Delete failed');
+        }
+      };
+
+      window.mmExportMd = function () {
+        const root = mmNode(ws.map.rootId);
+        const defBase = mmCurrentFile ? mmCurrentFile.replace(/\.(md|markdown|txt)$/i, '') : slugFileName(root?.title, 'mindmap');
+        const fname = promptSaveFileName('Save mind map as (.md):', defBase, '.md');
+        if (!fname) return;
+        const content = mmBuildMarkdown();
+        fsSaveServerFile('mindmap', fname, content);
+        mmCurrentFile = fname;
+        const a = document.createElement('a');
+        a.href = URL.createObjectURL(new Blob([content], { type: 'text/markdown' }));
+        a.download = fname;
+        a.click();
+        showToast(`Saved "${fname}"`);
+      };
+      function relinkMapWithPlanner(nodes) {
+        let linked = 0;
+        const byTitle = new Map();
+        for (const n of Object.values(nodes)) {
+          const key = String(n.title || '').trim().toLowerCase();
+          if (key && !byTitle.has(key)) byTitle.set(key, n);
+        }
+        for (const t of ws.planner.todos) {
+          let target = (t.sourceNodeId && nodes[t.sourceNodeId]) ? nodes[t.sourceNodeId] : null;
+          if (!target && t.title) {
+            const key = String(t.title).trim().toLowerCase();
+            target = byTitle.get(key) || null;
+          }
+          if (target) {
+            t.sourceNodeId = target.id;
+            target.kind = 'todo';
+            target.done = !!t.done;
+            target.finalized = true;
+            linked++;
+          }
+        }
+        return linked;
+      }
+      window.mmImportMd = async function (input) {
+        const file = input.files?.[0]; if (!file) return;
+        const text = await file.text();
+        input.value = '';
+        mmLoadFromMarkdown(text, file.name);
+        fsSaveServerFile('mindmap', file.name, text);
       };
 
       // Mind map canvas pan/zoom/keyboard
@@ -3851,6 +4945,88 @@ UNIFIED_APP_PAGE = r"""<!DOCTYPE html>
         mmZoom = nz;
         mmApplyTransform();
       }, { passive: false });
+
+      // Touch pan (1 finger) & pinch-zoom (2 fingers) on Mind Map
+      let mmTouchMode = null, mmTouchSX = 0, mmTouchSY = 0, mmPinchDist = 0, mmPinchZoom = 1;
+      mmVp.addEventListener('touchstart', e => {
+        if (e.target.closest('.resize-handle, button, input, textarea, select')) return;
+        if (e.touches.length === 1) {
+          mmTouchMode = 'pan';
+          mmTouchSX = e.touches[0].clientX - mmPanX;
+          mmTouchSY = e.touches[0].clientY - mmPanY;
+        } else if (e.touches.length === 2) {
+          mmTouchMode = 'pinch';
+          const dx = e.touches[1].clientX - e.touches[0].clientX;
+          const dy = e.touches[1].clientY - e.touches[0].clientY;
+          mmPinchDist = Math.hypot(dx, dy) || 1;
+          mmPinchZoom = mmZoom;
+        }
+      }, { passive: true });
+      mmVp.addEventListener('touchmove', e => {
+        if (mmTouchMode === 'pan' && e.touches.length === 1) {
+          e.preventDefault();
+          mmPanX = e.touches[0].clientX - mmTouchSX;
+          mmPanY = e.touches[0].clientY - mmTouchSY;
+          mmApplyTransform();
+        } else if (mmTouchMode === 'pinch' && e.touches.length === 2) {
+          e.preventDefault();
+          const r = mmVp.getBoundingClientRect();
+          const t0 = e.touches[0], t1 = e.touches[1];
+          const mx = (t0.clientX + t1.clientX) / 2 - r.left;
+          const my = (t0.clientY + t1.clientY) / 2 - r.top;
+          const dist = Math.hypot(t1.clientX - t0.clientX, t1.clientY - t0.clientY) || 1;
+          const nz = Math.max(0.35, Math.min(2.2, +(mmPinchZoom * (dist / mmPinchDist)).toFixed(2)));
+          const k = nz / mmZoom;
+          mmPanX = mx - (mx - mmPanX) * k;
+          mmPanY = my - (my - mmPanY) * k;
+          mmZoom = nz;
+          mmApplyTransform();
+        }
+      }, { passive: false });
+      mmVp.addEventListener('touchend', e => {
+        if (e.touches.length === 0) mmTouchMode = null;
+        else if (e.touches.length === 1) {
+          mmTouchMode = 'pan';
+          mmTouchSX = e.touches[0].clientX - mmPanX;
+          mmTouchSY = e.touches[0].clientY - mmPanY;
+        }
+      });
+
+      // Pinch-zoom support on Diagrams canvas
+      const dgScroll = document.querySelector('.dg-canvas-scroll');
+      const dgCanvasEl = document.getElementById('dg-canvas');
+      if (dgScroll && dgCanvasEl) {
+        let dgScale = 1, dgPinchDist = 0, dgPinchBase = 1;
+        dgScroll.addEventListener('touchstart', e => {
+          if (e.touches.length === 2) {
+            dgPinchDist = Math.hypot(e.touches[1].clientX - e.touches[0].clientX, e.touches[1].clientY - e.touches[0].clientY) || 1;
+            dgPinchBase = dgScale;
+          }
+        }, { passive: true });
+        dgScroll.addEventListener('touchmove', e => {
+          if (e.touches.length === 2) {
+            e.preventDefault();
+            const d = Math.hypot(e.touches[1].clientX - e.touches[0].clientX, e.touches[1].clientY - e.touches[0].clientY) || 1;
+            dgScale = Math.max(0.45, Math.min(2.0, +(dgPinchBase * (d / dgPinchDist)).toFixed(2)));
+            dgCanvasEl.style.transformOrigin = '0 0';
+            dgCanvasEl.style.transform = `scale(${dgScale})`;
+          }
+        }, { passive: false });
+      }
+
+      // Slide-out Files drawer controls (mobile)
+      window.fsToggleDrawer = function () {
+        const panels = document.querySelectorAll('[data-files-panel]');
+        const bd = document.getElementById('files-backdrop');
+        const opening = !Array.from(panels).some(el => el.classList.contains('is-open'));
+        panels.forEach(el => el.classList.toggle('is-open', opening));
+        if (bd) bd.classList.toggle('is-open', opening);
+      };
+      window.fsCloseDrawer = function () {
+        document.querySelectorAll('[data-files-panel]').forEach(el => el.classList.remove('is-open'));
+        const bd = document.getElementById('files-backdrop');
+        if (bd) bd.classList.remove('is-open');
+      };
       function mmCenterOf(p) { return { cx: p.x + p.w / 2, cy: p.y + p.h / 2 }; }
       function mmEnsureVisible(id) {
         const vpEl = document.getElementById('mm-viewport');
@@ -4029,21 +5205,29 @@ UNIFIED_APP_PAGE = r"""<!DOCTYPE html>
         dgSyncCode(); dgRenderAll(); saveWs();
       };
       window.dgExportJson = function () {
-        const fname = promptSaveFileName('Save design diagram as (.json):', 'design-diagram', '.json');
+        const defBase = dgCurrentFile ? dgCurrentFile.replace(/\.(json|mmd)$/i, '') : 'design-diagram';
+        const fname = promptSaveFileName('Save design diagram as (.json):', defBase, '.json');
         if (!fname) return;
         dgSyncCode();
+        const content = JSON.stringify(ws.diagram, null, 2);
+        fsSaveServerFile('diagram', fname, content);
+        dgCurrentFile = fname;
         const a = document.createElement('a');
-        a.href = URL.createObjectURL(new Blob([JSON.stringify(ws.diagram, null, 2)], { type: 'application/json' }));
+        a.href = URL.createObjectURL(new Blob([content], { type: 'application/json' }));
         a.download = fname;
         a.click();
         showToast(`Saved "${fname}"`);
       };
       window.dgExportMermaid = function () {
-        const fname = promptSaveFileName('Export Mermaid diagram as (.mmd):', 'design-diagram', '.mmd');
+        const defBase = dgCurrentFile ? dgCurrentFile.replace(/\.(json|mmd)$/i, '') : 'design-diagram';
+        const fname = promptSaveFileName('Export Mermaid diagram as (.mmd):', defBase, '.mmd');
         if (!fname) return;
         dgSyncCode();
+        const content = ws.diagram.mermaidCode || dgSerialize();
+        fsSaveServerFile('diagram', fname, content);
+        dgCurrentFile = fname;
         const a = document.createElement('a');
-        a.href = URL.createObjectURL(new Blob([ws.diagram.mermaidCode || dgSerialize()], { type: 'text/plain' }));
+        a.href = URL.createObjectURL(new Blob([content], { type: 'text/plain' }));
         a.download = fname;
         a.click();
         showToast(`Saved "${fname}"`);
@@ -4410,6 +5594,7 @@ UNIFIED_APP_PAGE = r"""<!DOCTYPE html>
       // ===================================================================
       let plPickTodoId = null;
       let plEditTodoId = null;
+      window.plDoneGroupOpen = false;
       let plEditSlotKey = null;
       let plDragTodoId = null;
       let audioCtx = null;
@@ -4509,9 +5694,112 @@ UNIFIED_APP_PAGE = r"""<!DOCTYPE html>
           </div>
         `).join('');
       }
+      // Build crisp 12-hour & 60-minute SVG dial ticks once
+      (function initAnalogClockTicks() {
+        const g = document.getElementById('pl-clock-ticks');
+        if (!g || g.childElementCount) return;
+        let svg = '';
+        for (let i = 0; i < 60; i++) {
+          const isHour = i % 5 === 0;
+          const isMajor = i % 15 === 0;
+          const ang = (i * 6 - 90) * Math.PI / 180;
+          const rOut = 62;
+          const rIn = isMajor ? 53 : (isHour ? 55 : 59);
+          const x1 = (80 + rIn * Math.cos(ang)).toFixed(2);
+          const y1 = (80 + rIn * Math.sin(ang)).toFixed(2);
+          const x2 = (80 + rOut * Math.cos(ang)).toFixed(2);
+          const y2 = (80 + rOut * Math.sin(ang)).toFixed(2);
+          svg += `<line class="pl-clock-tick" x1="${x1}" y1="${y1}" x2="${x2}" y2="${y2}" stroke-width="${isMajor ? 2.4 : (isHour ? 1.7 : 0.9)}" opacity="${isHour ? 0.9 : 0.45}"></line>`;
+        }
+        g.innerHTML = svg;
+      })();
+
+      function plUpdateAnalogHero(now) {
+        const hrs = now.getHours();
+        const mins = now.getMinutes();
+        const secs = now.getSeconds();
+        const secDeg = secs * 6;
+        const minDeg = mins * 6 + secs * 0.1;
+        const hrDeg = (hrs % 12) * 30 + mins * 0.5;
+        const hh = document.getElementById('pl-hand-hour');
+        const mh = document.getElementById('pl-hand-min');
+        const sh = document.getElementById('pl-hand-sec');
+        if (hh) hh.setAttribute('transform', `rotate(${hrDeg} 80 80)`);
+        if (mh) mh.setAttribute('transform', `rotate(${minDeg} 80 80)`);
+        if (sh) sh.setAttribute('transform', `rotate(${secDeg} 80 80)`);
+
+        const frac = (hrs * 3600 + mins * 60 + secs) / 86400;
+        const arc = document.getElementById('pl-clock-day-arc');
+        const circ = 464.96;
+        if (arc) arc.setAttribute('stroke-dashoffset', (circ * (1 - frac)).toFixed(2));
+        const pctEl = document.getElementById('pl-kpi-day-pct');
+        if (pctEl) pctEl.textContent = `Day ${Math.round(frac * 100)}% elapsed`;
+
+        const dateEl = document.getElementById('pl-kpi-date');
+        if (dateEl) {
+          dateEl.textContent = new Intl.DateTimeFormat('en-US', {
+            weekday: 'short', month: 'short', day: 'numeric', year: 'numeric'
+          }).format(now);
+        }
+        const tzEl = document.getElementById('pl-kpi-tz');
+        if (tzEl) {
+          const tzName = Intl.DateTimeFormat().resolvedOptions().timeZone || 'Local';
+          tzEl.textContent = tzName.replace(/_/g, ' ');
+        }
+
+        // Now / Next scheduled task spotlight
+        const todayKey = todayStr();
+        const curMin = hrs * 60 + mins;
+        const todayTasks = (ws.planner?.todos || [])
+          .filter(t => !t.done && t.scheduledDate === todayKey && typeof t.scheduledStartSlot === 'number')
+          .sort((a, b) => a.scheduledStartSlot - b.scheduledStartSlot);
+        const nowTitleEl = document.getElementById('pl-kpi-now-title');
+        const nextSubEl = document.getElementById('pl-kpi-next');
+        if (nowTitleEl && nextSubEl) {
+          const active = todayTasks.find(t => {
+            const s = t.scheduledStartSlot * 30;
+            const e = s + (t.slotsCount || t.durationSlots || 1) * 30;
+            return curMin >= s && curMin < e;
+          });
+          if (active) {
+            const eMin = (active.scheduledStartSlot + (active.slotsCount || active.durationSlots || 1)) * 30;
+            const left = Math.max(0, eMin - curMin);
+            nowTitleEl.textContent = active.title;
+            nextSubEl.textContent = `In progress · ${left}m remaining`;
+          } else {
+            const upcoming = todayTasks.find(t => t.scheduledStartSlot * 30 > curMin);
+            if (upcoming) {
+              const sMin = upcoming.scheduledStartSlot * 30;
+              const diff = sMin - curMin;
+              const eta = diff >= 60 ? `${Math.floor(diff / 60)}h ${diff % 60}m` : `${diff}m`;
+              nowTitleEl.textContent = upcoming.title;
+              nextSubEl.textContent = `Starts in ${eta} (${formatSlot12(upcoming.scheduledStartSlot)})`;
+            } else {
+              nowTitleEl.textContent = todayTasks.length ? 'All done for now' : 'Clear schedule';
+              nextSubEl.textContent = 'No upcoming tasks today';
+            }
+          }
+        }
+
+        // Sync progress bars from KPI text
+        const tDone = (ws.planner?.todos || []).filter(t => t.done).length;
+        const tAll = (ws.planner?.todos || []).length;
+        const tBar = document.getElementById('pl-kpi-tasks-bar');
+        if (tBar) tBar.style.width = tAll ? `${Math.round((tDone / tAll) * 100)}%` : '0%';
+        const selD = ws.planner?.selectedDate || todayKey;
+        const bSlots = (ws.planner?.todos || [])
+          .filter(t => t.scheduledDate === selD && typeof t.scheduledStartSlot === 'number')
+          .reduce((acc, t) => acc + (t.slotsCount || t.durationSlots || 1), 0);
+        const bBar = document.getElementById('pl-kpi-blocked-bar');
+        if (bBar) bBar.style.width = `${Math.min(100, Math.round((bSlots / 48) * 100))}%`;
+      }
+
       function plTickClock() {
         const now = new Date();
-        document.getElementById('pl-kpi-clock').textContent = now.toTimeString().slice(0, 8);
+        document.getElementById('pl-kpi-clock').textContent = new Intl.DateTimeFormat('en-US', {
+          hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: true
+        }).format(now);
+        plUpdateAnalogHero(now);
         const btClk = document.getElementById('bt-live-clock');
         if (btClk) btClk.textContent = new Intl.DateTimeFormat('en-US', { hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: true }).format(now);
         if (ws.activeView === 'batches') btUpdateNowLine();
@@ -4819,30 +6107,57 @@ UNIFIED_APP_PAGE = r"""<!DOCTYPE html>
           if (f === 'unscheduled' && t.scheduledDate) return false;
           if (q && !t.title.toLowerCase().includes(q)) return false;
           return true;
+        }).sort((a, b) => {
+          const aSched = !!(a.scheduledDate && a.scheduledStartSlot !== null && a.scheduledStartSlot !== undefined);
+          const bSched = !!(b.scheduledDate && b.scheduledStartSlot !== null && b.scheduledStartSlot !== undefined);
+          if (aSched && !bSched) return -1;
+          if (!aSched && bSched) return 1;
+          if (aSched && bSched) {
+            const dc = String(a.scheduledDate).localeCompare(String(b.scheduledDate));
+            if (dc !== 0) return dc;
+            const sc = (a.scheduledStartSlot ?? 0) - (b.scheduledStartSlot ?? 0);
+            if (sc !== 0) return sc;
+            return String(a.title || '').localeCompare(String(b.title || ''));
+          }
+          return (b.createdAt || 0) - (a.createdAt || 0);
         });
         const box = document.getElementById('pl-todo-list');
         if (!items.length) { box.innerHTML = `<div class="empty-box" style="padding:16px;">No tasks match filter.</div>`; return; }
-        box.innerHTML = items.map(t => {
+        function formatTaskDayTime(t, sc) {
+          if (!t.scheduledDate || t.scheduledStartSlot === null || t.scheduledStartSlot === undefined) {
+            return `<span class="pill">Unscheduled</span>`;
+          }
+          const [yy, mm, dd] = String(t.scheduledDate).split('-').map(Number);
+          const dObj = (yy && mm && dd) ? new Date(yy, mm - 1, dd) : null;
+          const dayLbl = dObj
+            ? new Intl.DateTimeFormat('en-US', { weekday: 'short', month: 'short', day: 'numeric' }).format(dObj)
+            : String(t.scheduledDate);
+          const isToday = t.scheduledDate === todayStr();
+          return `<span class="pill pill-green">${isToday ? 'Today · ' : ''}${esc(dayLbl)} · ${esc(slotRange(t.scheduledStartSlot, sc))}</span>`;
+        }
+        const renderTodoCard = t => {
           const isEd = plEditTodoId === t.id;
           const sc = t.slotsCount || 1;
           return `
             <div class="pl-todo${t.done ? ' is-done' : ''}${plPickTodoId === t.id ? ' is-picking' : ''}" draggable="true" ondragstart="plDragTodo('${t.id}')">
               <div class="pl-todo-head">
                 <input type="checkbox" ${t.done ? 'checked' : ''} onchange="plToggleDone('${t.id}')" />
-                <div class="pl-todo-title">${esc(t.title)}</div>
-              </div>
-              <div class="pl-todo-meta">
+                <div class="pl-todo-title" title="${esc(t.title)}">${esc(t.title)}</div>
+                ${t.done ? `<span class="pl-done-badge">✓ Done</span>` : ''}
                 <span class="pill pill-blue">${formatDuration(sc)}</span>
+              </div>
+              <div class="pl-todo-when">
+                ${formatTaskDayTime(t, sc)}
                 ${t.priority === 'high' ? `<span class="pill pill-red">High</span>` : ''}
-                ${t.scheduledDate ? `<span class="pill pill-green">${esc(t.scheduledDate)} · ${slotRange(t.scheduledStartSlot, sc)}</span>` : `<span class="pill">Unscheduled</span>`}
                 ${t.sourceNodeId ? `<span class="pill pill-purple">MindMap</span>` : ''}
                 ${(t.logs && t.logs.length) ? `<span class="pill pill-amber">${t.logs.length} log${t.logs.length > 1 ? 's' : ''}</span>` : ''}
               </div>
-              ${(t.logs && t.logs.length) ? `<div class="pl-todo-latest"><strong>Last:</strong> ${esc(t.logs[0].doneNotes).slice(0, 90)}${t.logs[0].doneNotes.length > 90 ? '…' : ''}${t.logs[0].nextAction ? `<br/><strong>Next:</strong> ${esc(t.logs[0].nextAction)}${t.logs[0].nextDate ? ` (${esc(shortDateLabel(t.logs[0].nextDate))})` : ''}` : ''}</div>` : ''}
+              ${(t.logs && t.logs.length) ? `<div class="pl-todo-latest" title="${esc(t.logs[0].doneNotes)}${t.logs[0].nextAction ? ' | Next: ' + esc(t.logs[0].nextAction) : ''}"><strong>Last:</strong> ${esc(t.logs[0].doneNotes).slice(0, 75)}${t.logs[0].doneNotes.length > 75 ? '…' : ''}${t.logs[0].nextAction ? ` · <strong>Next:</strong> ${esc(t.logs[0].nextAction)}` : ''}</div>` : ''}
               <div class="pl-todo-actions">
                 <button type="button" class="btn btn-xs btn-primary" onclick="plStartPick('${t.id}')">${plPickTodoId === t.id ? 'Picking…' : (t.scheduledDate ? 'Move' : 'Schedule')}</button>
                 <button type="button" class="btn btn-xs" onclick="plOpenLogModal('${t.id}')">Log${(t.logs && t.logs.length) ? ` (${t.logs.length})` : ''}</button>
-                ${t.scheduledDate ? `<button type="button" class="btn btn-xs" onclick="plUnschedule('${t.id}')">Unschedule</button>` : ''}
+                ${t.scheduledDate ? `<button type="button" class="btn btn-xs" onclick="plExportTaskIcs('${t.id}')" title="Download .ics for Google Calendar">.ics</button>` : ''}
+                ${t.scheduledDate ? `<button type="button" class="btn btn-xs" onclick="plUnschedule('${t.id}')" title="Remove from slot">Unsched</button>` : ''}
                 <button type="button" class="btn btn-xs" onclick="plToggleEditTodo('${t.id}')">${isEd ? 'Close' : 'Edit'}</button>
                 <button type="button" class="btn btn-xs btn-danger" onclick="plDeleteTodo('${t.id}')">Del</button>
               </div>
@@ -4876,7 +6191,21 @@ UNIFIED_APP_PAGE = r"""<!DOCTYPE html>
               ` : ''}
             </div>
           `;
-        }).join('');
+        };
+        const activeItems = items.filter(t => !t.done);
+        const doneItems = items.filter(t => t.done);
+        let html = activeItems.map(renderTodoCard).join('');
+        if (doneItems.length) {
+          if (f === 'done' || !activeItems.length) {
+            html += doneItems.map(renderTodoCard).join('');
+          } else {
+            html += `<details class="pl-done-group" ${window.plDoneGroupOpen ? 'open' : ''} ontoggle="window.plDoneGroupOpen = this.open">
+              <summary>✓ Completed (${doneItems.length})</summary>
+              <div class="pl-done-group-body">${doneItems.map(renderTodoCard).join('')}</div>
+            </details>`;
+          }
+        }
+        box.innerHTML = html;
       };
       window.plDragTodo = function (id) { plDragTodoId = id; };
       window.plOpenSlotEdit = function (s) { const k = `${ws.planner.selectedDate}|${s}`; plEditSlotKey = plEditSlotKey === k ? null : k; plRenderSlots(); };
@@ -4927,7 +6256,7 @@ UNIFIED_APP_PAGE = r"""<!DOCTYPE html>
           }
           for (const todo of todos) {
             const isHead = todo.scheduledStartSlot === s;
-            html += `<div class="slot-line"><div class="slot-title-wrap" style="${todo.done ? 'opacity:0.65; text-decoration:line-through;' : ''}">`;
+            html += `<div class="slot-line"><div class="slot-title-wrap" style="${todo.done ? 'opacity:0.92;' : ''}">`;
             if (isHead) {
               html += `<input type="checkbox" ${todo.done ? 'checked' : ''} onchange="plToggleDone('${todo.id}')" /> <span>${esc(todo.title)}</span> <span class="pill pill-blue">${formatDuration(todo.slotsCount || 1)}</span>`;
             } else {
@@ -4977,7 +6306,9 @@ UNIFIED_APP_PAGE = r"""<!DOCTYPE html>
         document.getElementById('pl-slots').innerHTML = html;
       }
       function plRenderRemQueue() {
-        const list = ws.planner.todos.filter(t => !t.done && t.scheduledDate === ws.planner.selectedDate);
+        const list = ws.planner.todos
+          .filter(t => !t.done && t.scheduledDate === ws.planner.selectedDate)
+          .sort((a, b) => (a.scheduledStartSlot ?? 0) - (b.scheduledStartSlot ?? 0) || String(a.title || '').localeCompare(String(b.title || '')));
         document.getElementById('pl-rem-queue').innerHTML = list.length ? list.map(t => `
           <div class="pl-todo" style="padding:8px;">
             <div style="display:flex; justify-content:space-between; gap:6px;">
@@ -5037,6 +6368,94 @@ UNIFIED_APP_PAGE = r"""<!DOCTYPE html>
         a.download = `schedule-${ws.planner.selectedDate}.csv`;
         a.click();
       };
+      function icsEscape(str) {
+        return String(str || '')
+          .replace(/\\/g, '\\\\')
+          .replace(/;/g, '\\;')
+          .replace(/,/g, '\\,')
+          .replace(/\r?\n/g, '\\n');
+      }
+      function icsPad(n) { return String(n).padStart(2, '0'); }
+      function icsStampUtc(d) {
+        return `${d.getUTCFullYear()}${icsPad(d.getUTCMonth() + 1)}${icsPad(d.getUTCDate())}T${icsPad(d.getUTCHours())}${icsPad(d.getUTCMinutes())}${icsPad(d.getUTCSeconds())}Z`;
+      }
+      function icsLocalFromSlot(dateStr, slotIndex) {
+        const [y, m, d] = String(dateStr).split('-').map(Number);
+        const totalMin = slotIndex * 30;
+        const dt = new Date(y, m - 1, d, Math.floor(totalMin / 60), totalMin % 60, 0);
+        return `${dt.getFullYear()}${icsPad(dt.getMonth() + 1)}${icsPad(dt.getDate())}T${icsPad(dt.getHours())}${icsPad(dt.getMinutes())}00`;
+      }
+      function buildIcsFromTasks(tasks) {
+        const nowStamp = icsStampUtc(new Date());
+        const lines = [
+          'BEGIN:VCALENDAR',
+          'VERSION:2.0',
+          'PRODID:-//Task Studio//Time Planner//EN',
+          'CALSCALE:GREGORIAN',
+          'METHOD:PUBLISH'
+        ];
+        for (const t of tasks) {
+          if (!t.scheduledDate || t.scheduledStartSlot === null || t.scheduledStartSlot === undefined) continue;
+          const sc = t.slotsCount || 1;
+          const dtStart = icsLocalFromSlot(t.scheduledDate, t.scheduledStartSlot);
+          const dtEnd = icsLocalFromSlot(t.scheduledDate, t.scheduledStartSlot + sc);
+          const descParts = [
+            `Duration: ${formatDuration(sc)}`,
+            t.priority ? `Priority: ${t.priority}` : '',
+            t.done ? 'Status: Completed' : 'Status: Open'
+          ];
+          const lg = (t.logs && t.logs[0]) || null;
+          if (lg?.doneNotes) descParts.push(`Latest Outcome: ${lg.doneNotes}`);
+          if (lg?.nextAction) descParts.push(`Next Action: ${lg.nextAction}${lg.nextDate ? ' (' + lg.nextDate + ')' : ''}`);
+          const desc = descParts.filter(Boolean).join('\n');
+          lines.push('BEGIN:VEVENT');
+          lines.push(`UID:taskstudio-${String(t.id).replace(/[^a-zA-Z0-9_-]/g, '')}@local`);
+          lines.push(`DTSTAMP:${nowStamp}`);
+          lines.push(`DTSTART:${dtStart}`);
+          lines.push(`DTEND:${dtEnd}`);
+          lines.push(`SUMMARY:${icsEscape(t.title)}`);
+          if (desc) lines.push(`DESCRIPTION:${icsEscape(desc)}`);
+          lines.push(`STATUS:${t.done ? 'COMPLETED' : 'CONFIRMED'}`);
+          const lead = Number(t.reminder?.leadMinutes || 0);
+          if (t.reminder?.enabled !== false && lead >= 0) {
+            lines.push('BEGIN:VALARM');
+            lines.push('ACTION:DISPLAY');
+            lines.push(`DESCRIPTION:${icsEscape(t.title)}`);
+            lines.push(`TRIGGER:-PT${lead}M`);
+            lines.push('END:VALARM');
+          }
+          lines.push('END:VEVENT');
+        }
+        lines.push('END:VCALENDAR');
+        return lines.join('\r\n') + '\r\n';
+      }
+      function triggerIcsDownload(filename, content) {
+        const blob = new Blob([content], { type: 'text/calendar;charset=utf-8' });
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = filename;
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        setTimeout(() => URL.revokeObjectURL(url), 1000);
+      }
+      window.plExportIcs = function () {
+        const scheduled = (ws.planner.todos || []).filter(t => t.scheduledDate && t.scheduledStartSlot !== null && t.scheduledStartSlot !== undefined);
+        if (!scheduled.length) { showToast('No scheduled tasks to export.'); return; }
+        triggerIcsDownload(`task-studio-schedule-${ws.planner.selectedDate}.ics`, buildIcsFromTasks(scheduled));
+        showToast(`Exported ${scheduled.length} task${scheduled.length > 1 ? 's' : ''} to .ics`);
+      };
+      window.plExportTaskIcs = function (todoId) {
+        const t = (ws.planner.todos || []).find(x => x.id === todoId);
+        if (!t || !t.scheduledDate || t.scheduledStartSlot === null || t.scheduledStartSlot === undefined) {
+          showToast('Schedule this task first before exporting.');
+          return;
+        }
+        const slug = String(t.title || 'task').toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '').slice(0, 40) || 'task';
+        triggerIcsDownload(`${slug}-${t.scheduledDate}.ics`, buildIcsFromTasks([t]));
+        showToast('Task exported to .ics');
+      };
       window.plConvertTz = function (e) {
         e.preventDefault();
         const dv = document.getElementById('tz-date').value, tv = document.getElementById('tz-time').value;
@@ -5076,8 +6495,14 @@ UNIFIED_APP_PAGE = r"""<!DOCTYPE html>
           const info = await res.json();
           bmIsLocal = !!info.is_localhost;
           document.getElementById('bm-share-url').textContent = info.share_url;
+          const lo = document.getElementById('btn-logout');
+          if (lo) lo.hidden = !info.auth_enabled;
         } catch (_) {}
       }
+      window.tsLogout = async function () {
+        try { await fetch('/api/auth/logout', { method: 'POST' }); } catch (_) {}
+        location.replace('/login');
+      };
       async function bmLoad() {
         try {
           const res = await fetch('/api/bookmarks');
@@ -5679,11 +7104,17 @@ UNIFIED_APP_PAGE = r"""<!DOCTYPE html>
       ['folders', 'category', 'grid'].forEach(k => document.getElementById(`bm-v-${k}`).classList.toggle('is-active', k === bmView));
       bmLoadInfo();
       bmLoad();
+      fsLoadFiles();
       const hashView = location.hash.slice(1);
       switchView(['mindmap', 'diagrams', 'planner', 'batches', 'bookmarks'].includes(hashView) ? hashView : 'mindmap');
       if (ws.activeView === 'mindmap') mmFitView();
+      loadWsFromServer();
+      setInterval(() => pollWsVersion(false), 5000);
       setInterval(plTickClock, 1000);
       plTickClock();
+      if ('serviceWorker' in navigator && (location.protocol === 'https:' || location.hostname === 'localhost' || location.hostname === '127.0.0.1')) {
+        navigator.serviceWorker.register('/sw.js').catch(() => {});
+      }
     })();
   </script>
 </body>
@@ -5694,6 +7125,64 @@ UNIFIED_APP_PAGE = r"""<!DOCTYPE html>
 class BookmarkHandler(BaseHTTPRequestHandler):
     db_path = DB_PATH
     share_url = ""
+    auth_password = ""
+
+    def _is_https_request(self) -> bool:
+        proto = (self.headers.get("X-Forwarded-Proto") or "").split(",")[0].strip().lower()
+        return proto == "https"
+
+    def _get_session_token(self) -> str:
+        raw = self.headers.get("Cookie") or ""
+        if not raw:
+            return ""
+        c = SimpleCookie()
+        try:
+            c.load(raw)
+        except Exception:
+            return ""
+        morsel = c.get(SESSION_COOKIE_NAME)
+        return morsel.value if morsel else ""
+
+    def _hash_token(self, token: str) -> str:
+        return hashlib.sha256(token.encode("utf-8")).hexdigest()
+
+    def _is_authenticated(self) -> bool:
+        if not self.auth_password:
+            return True
+        token = self._get_session_token()
+        if not token:
+            return False
+        th = self._hash_token(token)
+        with DB_LOCK:
+            conn = get_connection(self.db_path)
+            try:
+                row = conn.execute("SELECT 1 FROM sessions WHERE token_hash = ?", (th,)).fetchone()
+            finally:
+                conn.close()
+        return row is not None
+
+    def _require_auth(self, parsed_path: str) -> bool:
+        if not self.auth_password:
+            return True
+        if parsed_path in (
+            "/login",
+            "/api/auth/login",
+            "/manifest.json",
+            "/sw.js",
+            "/icon.svg",
+            "/icon-192.png",
+            "/icon-512.png",
+        ):
+            return True
+        if self._is_authenticated():
+            return True
+        if parsed_path.startswith("/api/"):
+            self._send_json(HTTPStatus.UNAUTHORIZED, {"error": "Authentication required"})
+        else:
+            self.send_response(HTTPStatus.FOUND)
+            self.send_header("Location", "/login")
+            self.end_headers()
+        return False
 
     def log_message(self, format, *args):
         sys.stdout.write(f"[{self.log_date_time_string()}] {self.client_address[0]} - {format % args}\n")
@@ -5739,6 +7228,67 @@ class BookmarkHandler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         parsed = urlparse(self.path)
+        if parsed.path == "/login":
+            if not self.auth_password or self._is_authenticated():
+                self.send_response(HTTPStatus.FOUND)
+                self.send_header("Location", "/")
+                self.end_headers()
+                return
+            body = LOGIN_PAGE.encode("utf-8")
+            self.send_response(HTTPStatus.OK)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(body)
+            return
+
+        if not self._require_auth(parsed.path):
+            return
+
+        if parsed.path == "/manifest.json":
+            body = PWA_MANIFEST_JSON.encode("utf-8")
+            self.send_response(HTTPStatus.OK)
+            self.send_header("Content-Type", "application/manifest+json; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "public, max-age=3600")
+            self.end_headers()
+            self.wfile.write(body)
+            return
+
+        if parsed.path == "/sw.js":
+            body = PWA_SW_JS.encode("utf-8")
+            self.send_response(HTTPStatus.OK)
+            self.send_header("Content-Type", "application/javascript; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-cache")
+            self.end_headers()
+            self.wfile.write(body)
+            return
+
+        if parsed.path == "/icon.svg":
+            body = PWA_ICON_SVG.encode("utf-8")
+            self.send_response(HTTPStatus.OK)
+            self.send_header("Content-Type", "image/svg+xml; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "public, max-age=86400")
+            self.end_headers()
+            self.wfile.write(body)
+            return
+
+        if parsed.path in ("/icon-192.png", "/icon-512.png"):
+            sz = 192 if "192" in parsed.path else 512
+            if sz not in _ICON_PNG_CACHE:
+                _ICON_PNG_CACHE[sz] = _make_app_icon_png(sz)
+            body = _ICON_PNG_CACHE[sz]
+            self.send_response(HTTPStatus.OK)
+            self.send_header("Content-Type", "image/png")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "public, max-age=86400")
+            self.end_headers()
+            self.wfile.write(body)
+            return
+
         if parsed.path in ("/", "/brainstorm", "/diagrams", "/planner", "/batches", "/bookmarks"):
             body = UNIFIED_APP_PAGE.encode("utf-8")
             self.send_response(HTTPStatus.OK)
@@ -5754,6 +7304,7 @@ class BookmarkHandler(BaseHTTPRequestHandler):
                 "share_url": self.share_url,
                 "hostname": socket.gethostname(),
                 "is_localhost": self._is_localhost(),
+                "auth_enabled": bool(self.auth_password),
             })
             return
 
@@ -5766,6 +7317,71 @@ class BookmarkHandler(BaseHTTPRequestHandler):
                 {"browser": p["browser"], "browser_label": p["browser_label"], "profile": p["profile"]}
                 for p in profiles
             ])
+            return
+
+        if parsed.path == "/api/workspace/version":
+            with DB_LOCK:
+                conn = get_connection(self.db_path)
+                try:
+                    row = conn.execute(
+                        "SELECT version, updated_at FROM workspace_state WHERE key = 'default'"
+                    ).fetchone()
+                finally:
+                    conn.close()
+            if not row:
+                self._send_json(HTTPStatus.OK, {"exists": False, "version": 0, "updated_at": ""})
+            else:
+                self._send_json(HTTPStatus.OK, {
+                    "exists": True,
+                    "version": row["version"],
+                    "updated_at": row["updated_at"],
+                })
+            return
+
+        if parsed.path == "/api/workspace":
+            with DB_LOCK:
+                conn = get_connection(self.db_path)
+                try:
+                    row = conn.execute(
+                        "SELECT value_json, version, updated_at FROM workspace_state WHERE key = 'default'"
+                    ).fetchone()
+                finally:
+                    conn.close()
+            if not row:
+                self._send_json(HTTPStatus.OK, {"exists": False, "version": 0, "updated_at": "", "data": None})
+            else:
+                try:
+                    data_obj = json.loads(row["value_json"])
+                except json.JSONDecodeError:
+                    data_obj = None
+                self._send_json(HTTPStatus.OK, {
+                    "exists": True,
+                    "version": row["version"],
+                    "updated_at": row["updated_at"],
+                    "data": data_obj,
+                })
+            return
+
+        if parsed.path == "/api/files":
+            self._send_json(HTTPStatus.OK, list_workspace_files())
+            return
+
+        if parsed.path == "/api/files/read":
+            qs = parse_qs(parsed.query)
+            kind = (qs.get("kind") or [""])[0]
+            name = (qs.get("name") or [""])[0]
+            loc = (qs.get("loc") or ["folder"])[0]
+            fp = safe_workspace_file(kind, name, loc)
+            if not fp or not os.path.isfile(fp):
+                self._send_json(HTTPStatus.NOT_FOUND, {"error": "File not found"})
+                return
+            try:
+                with open(fp, "r", encoding="utf-8") as f:
+                    content = f.read()
+                st = os.stat(fp)
+                self._send_json(HTTPStatus.OK, {"name": name, "kind": kind, "loc": loc, "content": content, "mtime": int(st.st_mtime * 1000)})
+            except OSError as exc:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
             return
 
         if parsed.path == "/api/bookmarks":
@@ -5782,6 +7398,67 @@ class BookmarkHandler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         parsed = urlparse(self.path)
+
+        if parsed.path == "/api/auth/login":
+            if not self.auth_password:
+                self._send_json(HTTPStatus.OK, {"ok": True, "auth_enabled": False})
+                return
+            try:
+                data = self._read_json()
+            except json.JSONDecodeError:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Invalid JSON"})
+                return
+            supplied = str(data.get("password") or "")
+            if not hmac.compare_digest(supplied.encode("utf-8"), self.auth_password.encode("utf-8")):
+                self._send_json(HTTPStatus.UNAUTHORIZED, {"error": "Incorrect password."})
+                return
+            token = secrets.token_urlsafe(32)
+            th = self._hash_token(token)
+            now = datetime.now(timezone.utc).isoformat(timespec="seconds")
+            with DB_LOCK:
+                conn = get_connection(self.db_path)
+                try:
+                    conn.execute("INSERT OR REPLACE INTO sessions (token_hash, created_at) VALUES (?, ?)", (th, now))
+                    conn.commit()
+                finally:
+                    conn.close()
+            cookie = f"{SESSION_COOKIE_NAME}={token}; Path=/; HttpOnly; SameSite=Lax; Max-Age=2592000"
+            if self._is_https_request():
+                cookie += "; Secure"
+            body = json.dumps({"ok": True}).encode("utf-8")
+            self.send_response(HTTPStatus.OK)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Set-Cookie", cookie)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
+
+        if parsed.path == "/api/auth/logout":
+            token = self._get_session_token()
+            if token:
+                th = self._hash_token(token)
+                with DB_LOCK:
+                    conn = get_connection(self.db_path)
+                    try:
+                        conn.execute("DELETE FROM sessions WHERE token_hash = ?", (th,))
+                        conn.commit()
+                    finally:
+                        conn.close()
+            cookie = f"{SESSION_COOKIE_NAME}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0"
+            if self._is_https_request():
+                cookie += "; Secure"
+            body = json.dumps({"ok": True}).encode("utf-8")
+            self.send_response(HTTPStatus.OK)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Set-Cookie", cookie)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
+
+        if not self._require_auth(parsed.path):
+            return
 
         if parsed.path == "/api/import/preview-browser":
             if not self._is_localhost():
@@ -5863,6 +7540,35 @@ class BookmarkHandler(BaseHTTPRequestHandler):
                 finally:
                     conn.close()
             self._send_json(HTTPStatus.CREATED, {"added_count": added_count})
+            return
+
+        if parsed.path == "/api/workspace":
+            self._handle_save_workspace()
+            return
+
+        if parsed.path == "/api/files/save":
+            try:
+                data = self._read_json()
+            except json.JSONDecodeError:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Invalid JSON"})
+                return
+            kind = (data.get("kind") or "").strip()
+            name = (data.get("name") or "").strip()
+            content = data.get("content")
+            if content is None:
+                content = ""
+            ensure_workspace_dirs()
+            fp = safe_workspace_file(kind, name, "folder")
+            if not fp:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Invalid file kind or filename"})
+                return
+            try:
+                with open(fp, "w", encoding="utf-8") as f:
+                    f.write(str(content))
+                st = os.stat(fp)
+                self._send_json(HTTPStatus.OK, {"name": name, "kind": kind, "size": st.st_size, "mtime": int(st.st_mtime * 1000)})
+            except OSError as exc:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
             return
 
         if parsed.path == "/api/bookmarks":
@@ -5966,8 +7672,47 @@ class BookmarkHandler(BaseHTTPRequestHandler):
 
         self._send_json(HTTPStatus.NOT_FOUND, {"error": "Not found"})
 
+    def _handle_save_workspace(self):
+        try:
+            data = self._read_json()
+        except json.JSONDecodeError:
+            self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Invalid JSON"})
+            return
+        if not isinstance(data, dict):
+            self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Workspace payload must be a JSON object"})
+            return
+        now = datetime.now().isoformat(timespec="seconds")
+        payload_json = json.dumps(data, ensure_ascii=False)
+        with DB_LOCK:
+            conn = get_connection(self.db_path)
+            try:
+                row = conn.execute(
+                    "SELECT version FROM workspace_state WHERE key = 'default'"
+                ).fetchone()
+                new_ver = (row["version"] + 1) if row else 1
+                conn.execute(
+                    """
+                    INSERT INTO workspace_state (key, value_json, version, updated_at)
+                    VALUES ('default', ?, ?, ?)
+                    ON CONFLICT(key) DO UPDATE SET
+                        value_json = excluded.value_json,
+                        version = excluded.version,
+                        updated_at = excluded.updated_at
+                    """,
+                    (payload_json, new_ver, now),
+                )
+                conn.commit()
+            finally:
+                conn.close()
+        self._send_json(HTTPStatus.OK, {"ok": True, "version": new_ver, "updated_at": now})
+
     def do_PUT(self):
         parsed = urlparse(self.path)
+        if not self._require_auth(parsed.path):
+            return
+        if parsed.path == "/api/workspace":
+            self._handle_save_workspace()
+            return
         m = re.match(r"^/api/bookmarks/(\d+)$", parsed.path)
         if not m:
             self._send_json(HTTPStatus.NOT_FOUND, {"error": "Not found"})
@@ -6032,6 +7777,23 @@ class BookmarkHandler(BaseHTTPRequestHandler):
 
     def do_DELETE(self):
         parsed = urlparse(self.path)
+        if not self._require_auth(parsed.path):
+            return
+        if parsed.path == "/api/files":
+            qs = parse_qs(parsed.query)
+            kind = (qs.get("kind") or [""])[0]
+            name = (qs.get("name") or [""])[0]
+            loc = (qs.get("loc") or ["folder"])[0]
+            fp = safe_workspace_file(kind, name, loc)
+            if not fp or not os.path.isfile(fp):
+                self._send_json(HTTPStatus.NOT_FOUND, {"error": "File not found"})
+                return
+            try:
+                os.remove(fp)
+                self._send_json(HTTPStatus.OK, {"deleted": name})
+            except OSError as exc:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+            return
         m = re.match(r"^/api/bookmarks/(\d+)$", parsed.path)
         if not m:
             self._send_json(HTTPStatus.NOT_FOUND, {"error": "Not found"})
@@ -6050,12 +7812,27 @@ class BookmarkHandler(BaseHTTPRequestHandler):
                 conn.close()
 
 
-def run_server(host: str = "0.0.0.0", port: int = 8080, open_browser: bool = True) -> None:
+def run_server(
+    host: str = "0.0.0.0",
+    port: int = 8080,
+    open_browser: bool = True,
+    password: str = "",
+    data_dir: str = "",
+) -> None:
+    global DATA_DIR, DB_PATH, MINDMAPS_DIR, DIAGRAMS_DIR
+    if data_dir:
+        DATA_DIR = os.path.abspath(data_dir)
+        DB_PATH = os.path.join(DATA_DIR, "bookmarks.db")
+        MINDMAPS_DIR = os.path.join(DATA_DIR, "mindmaps")
+        DIAGRAMS_DIR = os.path.join(DATA_DIR, "diagrams")
+    os.makedirs(DATA_DIR, exist_ok=True)
+    ensure_workspace_dirs()
     init_db(DB_PATH)
     lan_ip = get_lan_ip()
     share_url = f"http://{lan_ip}:{port}"
     BookmarkHandler.share_url = share_url
     BookmarkHandler.db_path = DB_PATH
+    BookmarkHandler.auth_password = password or ""
 
     server = ThreadingHTTPServer((host, port), BookmarkHandler)
     print("=" * 60)
@@ -6063,7 +7840,9 @@ def run_server(host: str = "0.0.0.0", port: int = 8080, open_browser: bool = Tru
     print(f"  Local URL : http://localhost:{port}")
     print(f"  Team Link : {share_url}")
     print(f"  Hostname  : http://{socket.gethostname()}:{port}")
+    print(f"  Data Dir  : {DATA_DIR}")
     print(f"  Database  : {DB_PATH}")
+    print(f"  Auth      : {'Password enabled' if BookmarkHandler.auth_password else 'Disabled (open access)'}")
     print("=" * 60)
     print("Press Ctrl+C to stop.")
 
@@ -6080,8 +7859,16 @@ def run_server(host: str = "0.0.0.0", port: int = 8080, open_browser: bool = Tru
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Unified self-hosted Mind Map, Diagrams, Time Planner & Team Bookmarks")
-    parser.add_argument("--host", default="0.0.0.0", help="Host interface to bind (default: 0.0.0.0)")
-    parser.add_argument("--port", type=int, default=8080, help="Port to listen on (default: 8080)")
+    parser.add_argument("--host", default=os.environ.get("APP_HOST", "0.0.0.0"), help="Host interface to bind (default: 0.0.0.0)")
+    parser.add_argument("--port", type=int, default=int(os.environ.get("PORT", os.environ.get("APP_PORT", "8080"))), help="Port to listen on (default: 8080)")
+    parser.add_argument("--data-dir", default=os.environ.get("APP_DATA_DIR", ""), help="Directory for bookmarks.db, mindmaps/, and diagrams/")
+    parser.add_argument("--password", default=os.environ.get("APP_PASSWORD", ""), help="Enable password protection (or set APP_PASSWORD env var)")
     parser.add_argument("--no-browser", action="store_true", help="Do not auto-open browser on startup")
     args = parser.parse_args()
-    run_server(host=args.host, port=args.port, open_browser=not args.no_browser)
+    run_server(
+        host=args.host,
+        port=args.port,
+        open_browser=not args.no_browser,
+        password=args.password,
+        data_dir=args.data_dir,
+    )
