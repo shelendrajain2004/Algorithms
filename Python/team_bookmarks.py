@@ -1990,6 +1990,92 @@ UNIFIED_APP_PAGE = r"""<!DOCTYPE html>
       border-radius: 999px;
       width: fit-content;
     }
+    .pl-day-sched {
+      display: grid;
+      gap: 10px;
+      min-width: 0;
+    }
+    .pl-day-sched-head {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+    .pl-day-sched-title {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 8px;
+      font-size: 0.92rem;
+      font-weight: 700;
+      color: var(--text);
+    }
+    .pl-day-sched-summary {
+      display: inline-flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 6px;
+      font-size: 0.72rem;
+      font-weight: 600;
+      color: var(--muted);
+    }
+    .pl-day-sched-actions {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 5px;
+    }
+    .pl-day-cards {
+      display: grid;
+      grid-template-columns: repeat(auto-fill, minmax(150px, 1fr));
+      gap: 8px;
+    }
+    .pl-day-card {
+      text-align: left;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 8px 10px;
+      cursor: pointer;
+      display: grid;
+      gap: 5px;
+      color: var(--text);
+      transition: border-color 0.14s, background 0.14s, transform 0.1s;
+    }
+    .pl-day-card:hover { border-color: var(--accent); transform: translateY(-1px); }
+    .pl-day-card.is-selected {
+      border-color: var(--accent);
+      background: var(--accent-soft);
+      box-shadow: 0 0 0 2px var(--accent-ring);
+    }
+    .pl-day-card.is-all-done { border-left: 3px solid var(--green); }
+    .pl-day-card.is-has-pending { border-left: 3px solid var(--amber); }
+    .pl-day-card.is-backlog { border-left: 3px solid var(--muted); }
+    .pl-day-card-top {
+      display: flex;
+      justify-content: space-between;
+      align-items: baseline;
+      gap: 4px;
+    }
+    .pl-day-card-name { font-size: 0.78rem; font-weight: 700; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .pl-day-card-hrs { font-size: 0.68rem; font-family: var(--font-mono); color: var(--muted); flex-shrink: 0; }
+    .pl-day-card-counts {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 4px;
+      align-items: center;
+    }
+    .pl-dc-pill {
+      padding: 1px 6px;
+      border-radius: 999px;
+      font-size: 0.66rem;
+      font-weight: 700;
+      font-family: var(--font-mono);
+    }
+    .pl-dc-pend { background: var(--amber-soft); color: var(--amber); }
+    .pl-dc-done { background: var(--green-soft); color: var(--green); }
+    .pl-dc-zero { background: var(--surface-alt); color: var(--muted); }
     .pl-hero-kpis {
       display: grid;
       grid-template-columns: repeat(4, minmax(0, 1fr));
@@ -2127,6 +2213,55 @@ UNIFIED_APP_PAGE = r"""<!DOCTYPE html>
       padding: 0 6px 6px;
     }
     .pl-todo.is-picking { border-color: var(--accent); background: var(--accent-soft); }
+    .pl-todo.is-overdue {
+      background: var(--red-soft);
+      border-color: var(--red);
+      border-left: 4px solid var(--red);
+    }
+    .pl-overdue-badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 3px;
+      padding: 1px 6px;
+      border-radius: 999px;
+      font-size: 0.66rem;
+      font-weight: 700;
+      background: var(--red);
+      color: #fff;
+      flex-shrink: 0;
+    }
+    .pl-overdue-group {
+      margin-bottom: 6px;
+      border: 1px solid var(--red);
+      border-radius: 8px;
+      background: var(--red-soft);
+      overflow: hidden;
+    }
+    .pl-overdue-group-head {
+      padding: 6px 10px;
+      font-size: 0.74rem;
+      font-weight: 700;
+      color: var(--red);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+    }
+    .pl-overdue-group-body {
+      display: grid;
+      gap: 5px;
+      padding: 0 6px 6px;
+    }
+    .seg-btn.is-overdue-btn.is-active {
+      background: var(--red);
+      color: #fff;
+      border-color: var(--red);
+    }
+    .pl-day-card.is-overdue-card {
+      border-color: var(--red);
+      border-left: 3px solid var(--red);
+      background: var(--red-soft);
+    }
+    .pl-dc-over { background: var(--red); color: #fff; }
     .pl-todo-head { display: flex; align-items: center; gap: 6px; min-width: 0; }
     .pl-todo-head input[type="checkbox"] { margin: 0; flex-shrink: 0; }
     .pl-todo-title {
@@ -2705,33 +2840,30 @@ UNIFIED_APP_PAGE = r"""<!DOCTYPE html>
           </div>
         </div>
 
-        <div class="pl-hero-kpis">
-          <div class="pl-kpi kpi-live">
-            <div class="pl-kpi-label">Now / Next Up</div>
-            <strong id="pl-kpi-now-title" style="font-size:0.96rem; font-family:inherit;">Clear schedule</strong>
-            <span id="pl-kpi-next">No upcoming tasks today</span>
-          </div>
-          <div class="pl-kpi kpi-done">
-            <div class="pl-kpi-label">Tasks Completed</div>
-            <strong id="pl-kpi-tasks">0 / 0</strong>
-            <span id="pl-kpi-tasks-sub">Tasks completed</span>
-            <div class="pl-kpi-bar"><i id="pl-kpi-tasks-bar"></i></div>
-          </div>
-          <div class="pl-kpi">
-            <div class="pl-kpi-label">Time Blocked</div>
-            <strong id="pl-kpi-blocked">0.0 hrs</strong>
-            <span id="pl-kpi-blocked-sub">0 of 48 slots reserved</span>
-            <div class="pl-kpi-bar"><i id="pl-kpi-blocked-bar"></i></div>
-          </div>
-          <div class="pl-kpi kpi-rem">
-            <div class="pl-kpi-label">Reminders &amp; Actions</div>
-            <strong id="pl-kpi-rems">0 armed</strong>
-            <div style="display:flex; flex-wrap:wrap; gap:5px; margin-top:4px;">
+        <div class="pl-day-sched">
+          <div class="pl-day-sched-head">
+            <div class="pl-day-sched-title">
+              <span>Day Schedule</span>
+              <span class="pl-day-sched-summary">
+                <span class="pill pill-green" id="pl-kpi-tasks">0 / 0</span>
+                <span class="pill pill-blue" id="pl-kpi-blocked">0.0 hrs</span>
+                <span class="pill pill-amber" id="pl-kpi-rems">0 armed</span>
+                <span id="pl-kpi-blocked-sub" hidden>0 of 48 slots reserved</span>
+              </span>
+            </div>
+            <div class="pl-day-sched-actions">
               <button type="button" class="btn btn-xs" id="pl-sound-btn" onclick="plToggleSound()">Sound: On</button>
               <button type="button" class="btn btn-xs" onclick="plTestAlert()">Test Chime</button>
               <button type="button" class="btn btn-xs" onclick="plExportCsv()">CSV</button>
               <button type="button" class="btn btn-xs" onclick="plExportIcs()" title="Export scheduled tasks as .ics for Google Calendar, Apple Calendar, or Outlook">Export .ics</button>
             </div>
+          </div>
+          <div id="pl-day-cards" class="pl-day-cards"></div>
+          <div style="font-size:0.74rem; color:var(--muted); display:flex; flex-wrap:wrap; gap:6px; align-items:center;">
+            <strong style="color:var(--text-secondary);">Now / Next:</strong>
+            <span id="pl-kpi-now-title" style="font-weight:600; color:var(--text);">Clear schedule</span>
+            <span>·</span>
+            <span id="pl-kpi-next">No upcoming tasks today</span>
           </div>
         </div>
       </div>
@@ -2821,11 +2953,30 @@ UNIFIED_APP_PAGE = r"""<!DOCTYPE html>
                   <button type="button" class="seg-btn" id="pl-flt-open" onclick="plSetFilter('active')">Open</button>
                   <button type="button" class="seg-btn" id="pl-flt-sched" onclick="plSetFilter('scheduled')">Scheduled</button>
                   <button type="button" class="seg-btn" id="pl-flt-unsched" onclick="plSetFilter('unscheduled')">Backlog</button>
+                  <button type="button" class="seg-btn is-overdue-btn" id="pl-flt-overdue" onclick="plSetFilter('overdue')">Overdue</button>
                   <button type="button" class="seg-btn" id="pl-flt-done" onclick="plSetFilter('done')">Done</button>
                 </div>
                 <button type="button" class="btn btn-xs btn-danger" onclick="plClearDone()">Clear Done</button>
               </div>
-              <input id="pl-search" type="search" class="input" placeholder="Search planner tasks…" oninput="plRenderTodos()" />
+              <div style="display:grid; gap:6px;">
+                <input id="pl-search" type="search" class="input" placeholder="Search by title, priority, or category…" oninput="plRenderTodos()" />
+                <div class="row-2" style="gap:6px;">
+                  <select id="pl-flt-prio" class="select" onchange="plRenderTodos()" aria-label="Filter by priority">
+                    <option value="">All Priorities</option>
+                    <option value="high">High Priority</option>
+                    <option value="normal">Normal Priority</option>
+                    <option value="low">Low Priority</option>
+                  </select>
+                  <select id="pl-flt-cat" class="select" onchange="plRenderTodos()" aria-label="Filter by category">
+                    <option value="">All Categories</option>
+                    <option value="deep-work">Deep Work</option>
+                    <option value="meeting">Meeting</option>
+                    <option value="admin">Admin</option>
+                    <option value="personal">Personal</option>
+                    <option value="overdue">Overdue</option>
+                  </select>
+                </div>
+              </div>
               <div id="pl-todo-list" class="pl-todo-list"></div>
             </div>
 
@@ -5898,11 +6049,24 @@ UNIFIED_APP_PAGE = r"""<!DOCTYPE html>
         plRenderAll(); saveWs();
         showToast(`Added "${title}" (${formatDuration(slotsCount)})`);
       };
+      function isTaskOverdue(t) {
+        if (!t || t.done || !t.scheduledDate) return false;
+        const today = todayStr();
+        if (String(t.scheduledDate) < today) return true;
+        if (String(t.scheduledDate) === today && t.scheduledStartSlot !== null && t.scheduledStartSlot !== undefined) {
+          const now = new Date();
+          const curMin = now.getHours() * 60 + now.getMinutes();
+          const endMin = (Number(t.scheduledStartSlot) + Number(t.slotsCount || 1)) * 30;
+          return endMin <= curMin;
+        }
+        return false;
+      }
       window.plSetFilter = function (f) {
         ws.planner.filter = f;
-        ['all', 'open', 'sched', 'unsched', 'done'].forEach(k => {
+        ['all', 'open', 'sched', 'unsched', 'overdue', 'done'].forEach(k => {
           const map = { open: 'active', sched: 'scheduled', unsched: 'unscheduled' };
-          document.getElementById(`pl-flt-${k}`).classList.toggle('is-active', (map[k] || k) === f);
+          const el = document.getElementById(`pl-flt-${k}`);
+          if (el) el.classList.toggle('is-active', (map[k] || k) === f);
         });
         plRenderTodos();
       };
@@ -6090,6 +6254,8 @@ UNIFIED_APP_PAGE = r"""<!DOCTYPE html>
         t.title = document.getElementById(`pl-ed-title-${id}`).value.trim() || t.title;
         t.slotsCount = newDur;
         t.priority = document.getElementById(`pl-ed-prio-${id}`).value;
+        const catEl = document.getElementById(`pl-ed-cat-${id}`);
+        if (catEl) t.category = catEl.value;
         t.reminder.leadMinutes = Number(document.getElementById(`pl-ed-lead-${id}`).value);
         if (t.sourceNodeId && ws.map.nodes[t.sourceNodeId]) {
           ws.map.nodes[t.sourceNodeId].title = t.title;
@@ -6098,14 +6264,27 @@ UNIFIED_APP_PAGE = r"""<!DOCTYPE html>
         plRenderAll(); saveWs();
       };
       window.plRenderTodos = function () {
-        const q = (document.getElementById('pl-search').value || '').toLowerCase();
+        const q = (document.getElementById('pl-search').value || '').trim().toLowerCase();
+        const pf = (document.getElementById('pl-flt-prio')?.value || '').toLowerCase();
+        const cf = (document.getElementById('pl-flt-cat')?.value || '').toLowerCase();
         const f = ws.planner.filter;
+        const catLabels = { 'deep-work': 'Deep Work', meeting: 'Meeting', admin: 'Admin', personal: 'Personal' };
         const items = ws.planner.todos.filter(t => {
+          const over = isTaskOverdue(t);
           if (f === 'active' && t.done) return false;
           if (f === 'done' && !t.done) return false;
+          if (f === 'overdue' && !over) return false;
           if (f === 'scheduled' && !t.scheduledDate) return false;
           if (f === 'unscheduled' && t.scheduledDate) return false;
-          if (q && !t.title.toLowerCase().includes(q)) return false;
+          const tPrio = String(t.priority || 'normal').toLowerCase();
+          const tCat = String(t.category || '').toLowerCase();
+          if (pf && tPrio !== pf) return false;
+          if (cf === 'overdue' && !over) return false;
+          if (cf && cf !== 'overdue' && tCat !== cf) return false;
+          if (q) {
+            const hay = `${t.title || ''} ${tPrio} ${tCat} ${catLabels[tCat] || ''} ${over ? 'overdue' : ''}`.toLowerCase();
+            if (!hay.includes(q)) return false;
+          }
           return true;
         }).sort((a, b) => {
           const aSched = !!(a.scheduledDate && a.scheduledStartSlot !== null && a.scheduledStartSlot !== undefined);
@@ -6138,17 +6317,19 @@ UNIFIED_APP_PAGE = r"""<!DOCTYPE html>
         const renderTodoCard = t => {
           const isEd = plEditTodoId === t.id;
           const sc = t.slotsCount || 1;
+          const over = isTaskOverdue(t);
           return `
-            <div class="pl-todo${t.done ? ' is-done' : ''}${plPickTodoId === t.id ? ' is-picking' : ''}" draggable="true" ondragstart="plDragTodo('${t.id}')">
+            <div class="pl-todo${t.done ? ' is-done' : (over ? ' is-overdue' : '')}${plPickTodoId === t.id ? ' is-picking' : ''}" draggable="true" ondragstart="plDragTodo('${t.id}')">
               <div class="pl-todo-head">
                 <input type="checkbox" ${t.done ? 'checked' : ''} onchange="plToggleDone('${t.id}')" />
                 <div class="pl-todo-title" title="${esc(t.title)}">${esc(t.title)}</div>
-                ${t.done ? `<span class="pl-done-badge">✓ Done</span>` : ''}
+                ${t.done ? `<span class="pl-done-badge">✓ Done</span>` : (over ? `<span class="pl-overdue-badge">Overdue</span>` : '')}
                 <span class="pill pill-blue">${formatDuration(sc)}</span>
               </div>
               <div class="pl-todo-when">
                 ${formatTaskDayTime(t, sc)}
-                ${t.priority === 'high' ? `<span class="pill pill-red">High</span>` : ''}
+                ${t.priority === 'high' ? `<span class="pill pill-red">High</span>` : (t.priority === 'low' ? `<span class="pill">Low</span>` : '')}
+                ${t.category ? `<span class="pill">${esc(catLabels[t.category] || t.category)}</span>` : ''}
                 ${t.sourceNodeId ? `<span class="pill pill-purple">MindMap</span>` : ''}
                 ${(t.logs && t.logs.length) ? `<span class="pill pill-amber">${t.logs.length} log${t.logs.length > 1 ? 's' : ''}</span>` : ''}
               </div>
@@ -6182,6 +6363,14 @@ UNIFIED_APP_PAGE = r"""<!DOCTYPE html>
                       <option value="normal"${t.priority === 'normal' ? ' selected' : ''}>Normal</option>
                       <option value="low"${t.priority === 'low' ? ' selected' : ''}>Low</option>
                     </select>
+                    <select id="pl-ed-cat-${t.id}" class="select">
+                      <option value="deep-work"${t.category === 'deep-work' ? ' selected' : ''}>Deep Work</option>
+                      <option value="meeting"${t.category === 'meeting' ? ' selected' : ''}>Meeting</option>
+                      <option value="admin"${t.category === 'admin' ? ' selected' : ''}>Admin</option>
+                      <option value="personal"${t.category === 'personal' ? ' selected' : ''}>Personal</option>
+                    </select>
+                  </div>
+                  <div class="field">
                     <select id="pl-ed-lead-${t.id}" class="select">
                       ${[0,5,10,15,30].map(m => `<option value="${m}"${(t.reminder?.leadMinutes || 0) === m ? ' selected' : ''}>${m ? m + 'm before' : 'At start'}</option>`).join('')}
                     </select>
@@ -6192,9 +6381,21 @@ UNIFIED_APP_PAGE = r"""<!DOCTYPE html>
             </div>
           `;
         };
-        const activeItems = items.filter(t => !t.done);
+        const overdueItems = items.filter(t => isTaskOverdue(t));
+        const activeItems = items.filter(t => !t.done && !isTaskOverdue(t));
         const doneItems = items.filter(t => t.done);
-        let html = activeItems.map(renderTodoCard).join('');
+        let html = '';
+        if (overdueItems.length) {
+          if (f === 'overdue' || cf === 'overdue') {
+            html += overdueItems.map(renderTodoCard).join('');
+          } else {
+            html += `<div class="pl-overdue-group">
+              <div class="pl-overdue-group-head"><span>Overdue (${overdueItems.length})</span><span>Past scheduled time</span></div>
+              <div class="pl-overdue-group-body">${overdueItems.map(renderTodoCard).join('')}</div>
+            </div>`;
+          }
+        }
+        html += activeItems.map(renderTodoCard).join('');
         if (doneItems.length) {
           if (f === 'done' || !activeItems.length) {
             html += doneItems.map(renderTodoCard).join('');
@@ -6336,12 +6537,105 @@ UNIFIED_APP_PAGE = r"""<!DOCTYPE html>
         document.getElementById('pl-kpi-blocked').textContent = `${(busy * 0.5).toFixed(1)} hrs`;
         document.getElementById('pl-kpi-blocked-sub').textContent = `${busy} of 48 slots reserved`;
         document.getElementById('pl-kpi-rems').textContent = `${ws.planner.todos.filter(t => !t.done && t.scheduledDate === ws.planner.selectedDate && t.reminder?.enabled).length} armed`;
+        plRenderDaySchedule();
 
         plRenderAlerts();
         plRenderTodos();
         plRenderSlots();
         if (ws.planner.leftTab === 'rems') plRenderRemQueue();
         updateNavCounts();
+      }
+      function plRenderDaySchedule() {
+        const box = document.getElementById('pl-day-cards');
+        if (!box) return;
+        const todos = ws.planner.todos || [];
+        const today = todayStr();
+        const sel = ws.planner.selectedDate || today;
+        const tomorrowDt = new Date();
+        tomorrowDt.setDate(tomorrowDt.getDate() + 1);
+        const tomorrow = `${tomorrowDt.getFullYear()}-${String(tomorrowDt.getMonth() + 1).padStart(2, '0')}-${String(tomorrowDt.getDate()).padStart(2, '0')}`;
+
+        const byDate = new Map();
+        byDate.set(today, { pending: 0, done: 0, slots: 0 });
+        if (sel && !byDate.has(sel)) byDate.set(sel, { pending: 0, done: 0, slots: 0 });
+        let backlogPend = 0, backlogDone = 0;
+
+        for (const t of todos) {
+          if (t.scheduledDate) {
+            if (!byDate.has(t.scheduledDate)) byDate.set(t.scheduledDate, { pending: 0, done: 0, slots: 0 });
+            const row = byDate.get(t.scheduledDate);
+            if (t.done) row.done += 1; else row.pending += 1;
+            row.slots += (t.slotsCount || 1);
+          } else {
+            if (t.done) backlogDone += 1; else backlogPend += 1;
+          }
+        }
+
+        const dates = Array.from(byDate.keys()).sort((a, b) => a.localeCompare(b));
+        const fmtCardDate = ds => {
+          if (ds === today) {
+            const [y, m, d] = ds.split('-').map(Number);
+            const lbl = new Intl.DateTimeFormat('en-US', { month: 'short', day: 'numeric' }).format(new Date(y, m - 1, d));
+            return `Today · ${lbl}`;
+          }
+          if (ds === tomorrow) {
+            const [y, m, d] = ds.split('-').map(Number);
+            const lbl = new Intl.DateTimeFormat('en-US', { month: 'short', day: 'numeric' }).format(new Date(y, m - 1, d));
+            return `Tmrw · ${lbl}`;
+          }
+          const [y, m, d] = ds.split('-').map(Number);
+          return new Intl.DateTimeFormat('en-US', { weekday: 'short', month: 'short', day: 'numeric' }).format(new Date(y, m - 1, d));
+        };
+
+        let html = dates.map(ds => {
+          const st = byDate.get(ds);
+          const total = st.pending + st.done;
+          const pct = total ? Math.round((st.done / total) * 100) : 0;
+          const cls = ds === sel ? ' is-selected' : '';
+          const stateCls = total === 0 ? '' : (st.pending === 0 ? ' is-all-done' : ' is-has-pending');
+          return `<button type="button" class="pl-day-card${cls}${stateCls}" onclick="plSetDate('${ds}')" title="Jump calendar to ${esc(ds)}">
+            <div class="pl-day-card-top">
+              <span class="pl-day-card-name">${esc(fmtCardDate(ds))}</span>
+              <span class="pl-day-card-hrs">${st.slots ? (st.slots * 0.5).toFixed(1) + 'h' : '—'}</span>
+            </div>
+            <div class="pl-day-card-counts">
+              ${st.pending ? `<span class="pl-dc-pill pl-dc-pend">${st.pending} pending</span>` : ''}
+              ${st.done ? `<span class="pl-dc-pill pl-dc-done">✓ ${st.done} done</span>` : ''}
+              ${total === 0 ? `<span class="pl-dc-pill pl-dc-zero">No tasks</span>` : ''}
+            </div>
+            <div class="pl-kpi-bar" style="margin-top:1px;"><i style="width:${pct}%; background:${st.pending === 0 && total > 0 ? 'var(--green)' : 'var(--accent)'};"></i></div>
+          </button>`;
+        }).join('');
+
+        const overdueTotal = todos.filter(t => isTaskOverdue(t)).length;
+        if (overdueTotal > 0) {
+          html = `<button type="button" class="pl-day-card is-overdue-card" onclick="plSwitchLeft('todos'); plSetFilter('overdue');" title="Show overdue tasks">
+            <div class="pl-day-card-top">
+              <span class="pl-day-card-name" style="color:var(--red);">Overdue</span>
+              <span class="pl-day-card-hrs" style="color:var(--red); font-weight:700;">!</span>
+            </div>
+            <div class="pl-day-card-counts">
+              <span class="pl-dc-pill pl-dc-over">${overdueTotal} overdue</span>
+            </div>
+            <div class="pl-kpi-bar" style="margin-top:1px;"><i style="width:100%; background:var(--red);"></i></div>
+          </button>` + html;
+        }
+        if (backlogPend || backlogDone) {
+          const bTotal = backlogPend + backlogDone;
+          const bPct = bTotal ? Math.round((backlogDone / bTotal) * 100) : 0;
+          html += `<button type="button" class="pl-day-card is-backlog" onclick="plSwitchLeft('todos'); const f=document.getElementById('pl-filter'); if(f){f.value='unscheduled';} ws.planner.filter='unscheduled'; plRenderAll();" title="Show unscheduled backlog tasks">
+            <div class="pl-day-card-top">
+              <span class="pl-day-card-name">Unscheduled</span>
+              <span class="pl-day-card-hrs">${bTotal}</span>
+            </div>
+            <div class="pl-day-card-counts">
+              ${backlogPend ? `<span class="pl-dc-pill pl-dc-pend">${backlogPend} pending</span>` : ''}
+              ${backlogDone ? `<span class="pl-dc-pill pl-dc-done">✓ ${backlogDone} done</span>` : ''}
+            </div>
+            <div class="pl-kpi-bar" style="margin-top:1px;"><i style="width:${bPct}%; background:var(--green);"></i></div>
+          </button>`;
+        }
+        box.innerHTML = html;
       }
       window.plSetDate = function (d) { if (d) { ws.planner.selectedDate = d; plEditSlotKey = null; plRenderAll(); saveWs(); } };
       window.plShiftDate = function (delta) {
