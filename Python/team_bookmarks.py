@@ -1844,6 +1844,64 @@ UNIFIED_APP_PAGE = r"""<!DOCTYPE html>
       align-items: center;
     }
     .mm-node-badges:empty { display: none; }
+    .mm-badge-notes {
+      background: var(--accent-soft);
+      color: var(--accent);
+      border: 1px solid color-mix(in srgb, var(--accent) 30%, transparent);
+      cursor: pointer;
+    }
+    .mm-badge-notes:hover { filter: brightness(0.95); }
+    #mm-notes-modal {
+      width: min(660px, 92vw);
+      height: min(460px, 78vh);
+      min-width: 340px;
+      min-height: 260px;
+      max-width: 96vw;
+      max-height: 92vh;
+      resize: both;
+      overflow: hidden;
+      padding: 16px 18px;
+      box-sizing: border-box;
+    }
+    #mm-notes-modal[open] {
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+    #mm-notes-grid {
+      flex: 1;
+      min-height: 0;
+      display: grid;
+      grid-template-columns: 1fr;
+      gap: 10px;
+    }
+    #mm-notes-grid.mode-split { grid-template-columns: 1fr 1fr; }
+    #mm-notes-grid.mode-edit #mm-notes-preview-wrap { display: none; }
+    #mm-notes-grid.mode-preview #mm-notes-editor-wrap { display: none; }
+    #mm-notes-editor-wrap { display: flex; flex-direction: column; min-height: 0; }
+    #mm-notes-input {
+      flex: 1;
+      min-height: 120px;
+      height: 100%;
+      width: 100%;
+      resize: none;
+      font-family: var(--font-mono);
+      font-size: 0.82rem;
+      line-height: 1.5;
+    }
+    #mm-notes-preview-wrap {
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 12px 14px;
+      background: var(--bg);
+      overflow-y: auto;
+      min-height: 0;
+    }
+    @media (max-width: 720px) {
+      #mm-notes-modal { width: 95vw; height: 76vh; resize: none; }
+      #mm-notes-grid.mode-split { grid-template-columns: 1fr; }
+    }
+
     .mm-badge {
       font-size: 0.63rem;
       font-weight: 700;
@@ -3421,7 +3479,10 @@ UNIFIED_APP_PAGE = r"""<!DOCTYPE html>
               </div>
             </div>
             <div class="field">
-              <label class="field-label" for="mm-insp-notes">Notes</label>
+              <div style="display:flex; justify-content:space-between; align-items:center;">
+                <label class="field-label" for="mm-insp-notes" style="margin:0;">Notes</label>
+                <button type="button" class="btn btn-xs" onclick="mmOpenNotesModal(mmSelId)" title="Open notes in a resizable pop-up box">⤢ Pop-up</button>
+              </div>
               <textarea id="mm-insp-notes" class="textarea" rows="2" oninput="mmInspUpdateNotes(this.value)"></textarea>
             </div>
             <div style="display:flex; flex-wrap:wrap; gap:5px;">
@@ -4419,6 +4480,34 @@ UNIFIED_APP_PAGE = r"""<!DOCTYPE html>
     </form>
   </dialog>
 
+  <!-- Mind Map: Resizable Node Notes Modal -->
+  <dialog id="mm-notes-modal">
+    <div style="display:flex; flex-wrap:wrap; justify-content:space-between; align-items:center; gap:8px;">
+      <h2 id="mm-notes-modal-title" style="margin:0; font-size:1rem; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; max-width:65%;">Node Notes</h2>
+      <div style="display:flex; gap:4px; align-items:center;">
+        <button type="button" class="btn btn-xs btn-primary" id="mm-nm-edit" onclick="mmSetNotesMode('edit')">Edit</button>
+        <button type="button" class="btn btn-xs" id="mm-nm-split" onclick="mmSetNotesMode('split')">Split</button>
+        <button type="button" class="btn btn-xs" id="mm-nm-preview" onclick="mmSetNotesMode('preview')">Preview</button>
+      </div>
+    </div>
+    <input type="hidden" id="mm-notes-node-id" />
+    <div id="mm-notes-grid" class="mode-edit">
+      <div id="mm-notes-editor-wrap">
+        <textarea id="mm-notes-input" class="textarea" placeholder="Add detailed notes (supports Markdown headings, lists, **bold**, and | tables |)…" oninput="mmUpdateNotesPreview()"></textarea>
+      </div>
+      <div id="mm-notes-preview-wrap">
+        <div id="mm-notes-preview" class="cat-md"></div>
+      </div>
+    </div>
+    <div class="modal-actions" style="margin-top:0; justify-content:space-between; align-items:center;">
+      <span style="font-size:0.72rem; color:var(--muted);">Drag bottom-right corner to resize · Esc to close · Ctrl+Enter to save</span>
+      <div style="display:flex; gap:6px;">
+        <button type="button" class="btn" onclick="document.getElementById('mm-notes-modal').close()">Close</button>
+        <button type="button" class="btn btn-primary" onclick="mmSaveNotesModal()">Save Notes</button>
+      </div>
+    </div>
+  </dialog>
+
   <!-- Catalyst Tracker: Structured Research Notes Modal -->
   <dialog id="cat-notes-modal">
     <div style="display:flex; flex-wrap:wrap; justify-content:space-between; align-items:center; gap:8px; margin-bottom:8px;">
@@ -5295,6 +5384,16 @@ UNIFIED_APP_PAGE = r"""<!DOCTYPE html>
               const b = formatPlannerBadge(plannerTask);
               badges.innerHTML += `<span class="mm-badge mm-badge-sent" title="${esc(b.tip)}">✓ ${esc(b.text)}</span>`;
             }
+            if (n.notes && n.notes.trim()) {
+              const nb = document.createElement('button');
+              nb.type = 'button';
+              nb.className = 'mm-badge mm-badge-notes';
+              nb.title = 'Click to view/edit notes in pop-up';
+              nb.textContent = 'Notes';
+              nb.onmousedown = ev => ev.stopPropagation();
+              nb.onclick = ev => { ev.stopPropagation(); mmSelId = id; mmOpenNotesModal(id); };
+              badges.appendChild(nb);
+            }
             el.appendChild(badges);
 
             // Drag to reparent
@@ -5333,6 +5432,7 @@ UNIFIED_APP_PAGE = r"""<!DOCTYPE html>
               showCtxMenu(e.clientX, e.clientY, [
                 { heading: n.kind === 'todo' ? 'Task Options' : 'Idea Options' },
                 { label: 'Edit Text (Full Box)', hint: 'F2', action: () => { mmEditId = id; mmRenderAll(); } },
+                { label: n.notes && n.notes.trim() ? 'View / Edit Notes…' : 'Add Notes…', action: () => mmOpenNotesModal(id) },
                 { label: 'Add Subtopic', hint: 'Tab', action: () => mmAddChild(id) },
                 { label: 'Add Sibling', hint: 'Enter', disabled: isRoot, action: () => mmAddSibling() },
                 { sep: true },
@@ -5645,7 +5745,89 @@ UNIFIED_APP_PAGE = r"""<!DOCTYPE html>
       window.mmInspUpdateTitle = function (val) { const n = mmNode(mmSelId); if (n) { n.title = val || 'Untitled'; syncPlannerFromNode(n); mmRenderCanvas(); mmRenderSidebar(); saveWs(); } };
       window.mmInspUpdateKind = function (val) { const n = mmNode(mmSelId); if (n) { n.kind = val; if (val === 'idea') { n.done = false; n.finalized = false; } syncPlannerFromNode(n); mmRenderAll(); saveWs(); } };
       window.mmInspUpdatePrio = function (val) { const n = mmNode(mmSelId); if (n) { n.priority = val; mmRenderAll(); saveWs(); } };
-      window.mmInspUpdateNotes = function (val) { const n = mmNode(mmSelId); if (n) { n.notes = val; saveWs(); } };
+      window.mmInspUpdateNotes = function (val) {
+        const n = mmNode(mmSelId);
+        if (!n) return;
+        n.notes = val;
+        saveWs();
+      };
+
+      let mmNotesMode = 'edit';
+      window.mmSetNotesMode = function (mode) {
+        mmNotesMode = mode;
+        const grid = document.getElementById('mm-notes-grid');
+        if (grid) {
+          grid.classList.remove('mode-edit', 'mode-split', 'mode-preview');
+          grid.classList.add(`mode-${mode}`);
+        }
+        ['edit', 'split', 'preview'].forEach(m => {
+          const btn = document.getElementById(`mm-nm-${m}`);
+          if (btn) btn.classList.toggle('btn-primary', m === mode);
+        });
+        if (mode !== 'edit') mmUpdateNotesPreview();
+      };
+
+      window.mmUpdateNotesPreview = function () {
+        const ta = document.getElementById('mm-notes-input');
+        const pv = document.getElementById('mm-notes-preview');
+        if (!ta || !pv) return;
+        if (typeof catRenderMarkdown === 'function') {
+          pv.innerHTML = catRenderMarkdown(ta.value);
+        } else {
+          pv.textContent = ta.value || '';
+        }
+      };
+
+      window.mmOpenNotesModal = function (nodeId) {
+        const n = mmNode(nodeId || mmSelId);
+        if (!n) return;
+        document.getElementById('mm-notes-node-id').value = n.id;
+        document.getElementById('mm-notes-modal-title').textContent = `Notes — ${n.title || 'Untitled'}`;
+        document.getElementById('mm-notes-input').value = n.notes || '';
+        mmSetNotesMode(n.notes && n.notes.trim() ? 'preview' : 'edit');
+        mmUpdateNotesPreview();
+        const dlg = document.getElementById('mm-notes-modal');
+        dlg.showModal();
+        if (mmNotesMode !== 'preview') {
+          setTimeout(() => document.getElementById('mm-notes-input')?.focus(), 20);
+        }
+      };
+
+      window.mmSaveNotesModal = function () {
+        const id = document.getElementById('mm-notes-node-id').value;
+        const n = mmNode(id);
+        if (!n) return;
+        mmPushUndo();
+        n.notes = document.getElementById('mm-notes-input').value;
+        const ni = document.getElementById('mm-insp-notes');
+        if (ni && mmSelId === id) ni.value = n.notes;
+        document.getElementById('mm-notes-modal').close();
+        mmRenderAll();
+        saveWs();
+        showToast('Mind map node notes saved');
+      };
+
+      // Reliable Escape close for Notes pop-up dialogs (even when textarea is focused)
+      window.addEventListener('keydown', e => {
+        if (e.key === 'Escape') {
+          for (const dlgId of ['mm-notes-modal', 'cat-notes-modal']) {
+            const dlg = document.getElementById(dlgId);
+            if (dlg && dlg.open) {
+              e.preventDefault();
+              e.stopPropagation();
+              dlg.close();
+              return;
+            }
+          }
+        }
+        if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
+          const mmDlg = document.getElementById('mm-notes-modal');
+          if (mmDlg && mmDlg.open) {
+            e.preventDefault();
+            mmSaveNotesModal();
+          }
+        }
+      }, true);
       window.mmInspUpdateSize = function () {
         const n = mmNode(mmSelId); if (!n) return;
         const w = Number(document.getElementById('mm-insp-w').value);
