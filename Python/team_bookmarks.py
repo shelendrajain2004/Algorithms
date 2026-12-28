@@ -45,10 +45,12 @@ from urllib.parse import parse_qs, urlparse
 APP_DIR = os.path.dirname(os.path.abspath(__file__))
 DATA_DIR = os.path.abspath(os.environ.get("APP_DATA_DIR") or APP_DIR)
 DB_PATH = os.path.join(DATA_DIR, "bookmarks.db")
+CATALYST_DB_PATH = os.path.join(DATA_DIR, "catalysts.db")
 MINDMAPS_DIR = os.path.join(DATA_DIR, "mindmaps")
 DIAGRAMS_DIR = os.path.join(DATA_DIR, "diagrams")
 SESSION_COOKIE_NAME = "ts_session"
 DB_LOCK = threading.Lock()
+CATALYST_DB_LOCK = threading.Lock()
 
 MINDMAP_EXTS = (".md", ".markdown", ".txt")
 DIAGRAM_EXTS = (".json", ".mmd")
@@ -301,6 +303,317 @@ def init_db(db_path: str = DB_PATH) -> None:
             conn.commit()
         finally:
             conn.close()
+
+
+def get_catalyst_connection(db_path: str = CATALYST_DB_PATH) -> sqlite3.Connection:
+    conn = sqlite3.connect(db_path)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA journal_mode=WAL")
+    conn.execute("PRAGMA foreign_keys=ON")
+    return conn
+
+
+def _stamp_company_notes_date(notes_text: str, now_dt: datetime) -> str:
+    raw = str(notes_text or "").replace("\r\n", "\n")
+    if not raw.strip():
+        return ""
+    stamp = now_dt.strftime("%d %b %Y, %I:%M %p")
+    stamp_line = f"> *Last updated: {stamp}*"
+    pat = re.compile(r"^>\s*\*Last updated:.*\*\s*$", re.MULTILINE)
+    if pat.search(raw):
+        return pat.sub(stamp_line, raw, count=1)
+    return f"{stamp_line}\n\n{raw.lstrip()}"
+
+
+def _infer_checklist_category(title: str) -> str:
+    t = title.lower()
+    if any(k in t for k in ("ebitda", "margin", "gross margin", "opm", "gm")):
+        return "Margin"
+    if any(k in t for k in ("ocf", "cash flow", "fcf", "debt", "working capital", "nowc", "inventory")):
+        return "Balance Sheet"
+    if any(k in t for k in ("plant", "bed", "capacity", "utilization", "qualif", "commission", "capex", "facility", "trial")):
+        return "Capacity"
+    if any(k in t for k in ("fda", "usfda", "approval", "regulatory", "jv", "validation")):
+        return "Regulatory"
+    if any(k in t for k in ("growth", "revenue", "run-rate", "guidance", "demand", "arpp", "volume", "stabiliz")):
+        return "Demand"
+    return "Checklist"
+
+
+def _extract_next_quarter_checkpoints(notes_text: str) -> list:
+    raw = str(notes_text or "").replace("\r\n", "\n")
+    lines = raw.split("\n")
+    heading_pat = re.compile(r"^\s*(?:#{1,4}\s+|\*\*)?(.+?)\*?\*?\s*$")
+    target_pat = re.compile(r"next[\s-]*quarter\s+checklist|what\s+to\s+watch\s+first", re.IGNORECASE)
+    qtr_pat = re.compile(r"\b(Q[1-4]\s*FY\d{2}|H[12]\s*FY\d{2}|FY\d{2})\b", re.IGNORECASE)
+    item_pat = re.compile(r"^\s*(?:[-*•]\s+(?:\[[ xX]\]\s+)?|\d+\.\s+)(.+?)\s*$")
+
+    in_section = False
+    section_qtr = "Next Qtr"
+    items = []
+    for line in lines:
+        trimmed = line.strip()
+        if not in_section:
+            if not trimmed:
+                continue
+            is_heading = bool(re.match(r"^\s*#{1,4}\s+", line)) or bool(re.match(r"^\s*\*\*[^*]+\*\*\s*:?\s*$", trimmed))
+            if is_heading and target_pat.search(trimmed):
+                in_section = True
+                qm = qtr_pat.search(trimmed)
+                section_qtr = re.sub(r"\s+", " ", qm.group(1).upper()) if qm else "Next Qtr"
+            continue
+
+        if re.match(r"^\s*#{1,4}\s+", line) or re.match(r"^\s*---+\s*$", line):
+            break
+        if not trimmed:
+            continue
+        im = item_pat.match(line)
+        if not im:
+            if re.match(r"^\s*\*\*[^*]+\*\*\s*$", trimmed) and not target_pat.search(trimmed):
+                break
+            continue
+        txt = im.group(1).strip()
+        txt = re.sub(r"\*\*([^*]+)\*\*", r"\1", txt)
+        txt = re.sub(r"\*([^*]+)\*", r"\1", txt)
+        txt = re.sub(r"\s+", " ", txt).strip(" -:")
+        if not txt or len(txt) < 3:
+            continue
+        qm = qtr_pat.search(txt)
+        qtr = re.sub(r"\s+", " ", qm.group(1).upper()) if qm else section_qtr
+        items.append({
+            "target_quarter": qtr,
+            "title": txt[:240],
+            "category": _infer_checklist_category(txt),
+        })
+    return items
+
+
+def _sync_checklist_to_catalysts(conn: sqlite3.Connection, cid: int, notes_text: str, now_iso: str) -> int:
+    extracted = _extract_next_quarter_checkpoints(notes_text)
+    if not extracted:
+        return 0
+    existing_rows = conn.execute("SELECT title FROM catalysts WHERE company_id = ?", (cid,)).fetchall()
+    existing_norm = {re.sub(r"\s+", " ", (r["title"] or "").strip().lower()) for r in existing_rows}
+    created = 0
+    for it in extracted:
+        norm = re.sub(r"\s+", " ", it["title"].strip().lower())
+        if norm in existing_norm:
+            continue
+        conn.execute(
+            """
+            INSERT INTO catalysts (company_id, target_quarter, title, category, target_metric, actual_value, status, due_date, created_at, updated_at)
+            VALUES (?, ?, ?, ?, '', '', 'Pending', '', ?, ?)
+            """,
+            (cid, it["target_quarter"], it["title"], it["category"], now_iso, now_iso),
+        )
+        existing_norm.add(norm)
+        created += 1
+    return created
+
+
+def init_catalyst_db(db_path: str = CATALYST_DB_PATH) -> None:
+    os.makedirs(os.path.dirname(os.path.abspath(db_path)), exist_ok=True)
+    with CATALYST_DB_LOCK:
+        conn = get_catalyst_connection(db_path)
+        try:
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS companies (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    name TEXT NOT NULL,
+                    ticker TEXT NOT NULL DEFAULT '',
+                    sector TEXT NOT NULL DEFAULT '',
+                    score INTEGER NOT NULL DEFAULT 0,
+                    conviction TEXT NOT NULL DEFAULT 'High',
+                    status TEXT NOT NULL DEFAULT 'On Track',
+                    dated_catalysts TEXT NOT NULL DEFAULT '',
+                    capacity_drivers TEXT NOT NULL DEFAULT '',
+                    company_notes TEXT NOT NULL DEFAULT '',
+                    notes_updated_at TEXT NOT NULL DEFAULT '',
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                )
+                """
+            )
+            _c_cols = [r["name"] for r in conn.execute("PRAGMA table_info(companies)").fetchall()]
+            if "company_notes" not in _c_cols:
+                conn.execute("ALTER TABLE companies ADD COLUMN company_notes TEXT NOT NULL DEFAULT ''")
+            if "notes_updated_at" not in _c_cols:
+                conn.execute("ALTER TABLE companies ADD COLUMN notes_updated_at TEXT NOT NULL DEFAULT ''")
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS catalysts (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    company_id INTEGER NOT NULL,
+                    target_quarter TEXT NOT NULL DEFAULT '',
+                    title TEXT NOT NULL,
+                    category TEXT NOT NULL DEFAULT 'Pipeline',
+                    target_metric TEXT NOT NULL DEFAULT '',
+                    actual_value TEXT NOT NULL DEFAULT '',
+                    status TEXT NOT NULL DEFAULT 'Pending',
+                    due_date TEXT NOT NULL DEFAULT '',
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    FOREIGN KEY (company_id) REFERENCES companies(id) ON DELETE CASCADE
+                )
+                """
+            )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS catalyst_updates (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    company_id INTEGER NOT NULL,
+                    quarter TEXT NOT NULL DEFAULT '',
+                    entry_date TEXT NOT NULL,
+                    summary TEXT NOT NULL,
+                    verdict TEXT NOT NULL DEFAULT 'On Track',
+                    created_at TEXT NOT NULL,
+                    FOREIGN KEY (company_id) REFERENCES companies(id) ON DELETE CASCADE
+                )
+                """
+            )
+            cnt = conn.execute("SELECT COUNT(*) FROM companies").fetchone()[0]
+            if cnt == 0:
+                now = datetime.now().isoformat(timespec="seconds")
+                today = datetime.now().strftime("%Y-%m-%d")
+                seed_companies = [
+                    {
+                        "name": "Laurus Labs",
+                        "ticker": "LAURUSLABS",
+                        "sector": "Pharma / CDMO",
+                        "score": 91,
+                        "conviction": "High",
+                        "status": "On Track",
+                        "dated_catalysts": "Small-molecule CDMO Q2 sales jumped +86% YoY to ₹875 Cr (H1: ₹1,710 Cr, +77% YoY); Affordable Medicines +15% YoY to ₹1,302 Cr. 125+ active CDMO projects with no significant customer concentration or near-term patent cliffs.",
+                        "capacity_drivers": "Invested ₹864 Cr in H1 (₹470 Cr in Q2) toward ₹3,000 Cr FY27–FY28 capex plan. 500,000L Laurus Bio 4 facility qualifying in Q3 FY27 ahead of commercial supplies in Q1 FY28, KRKA JV validations in mid-2027, peptide commercial revenues by ~'29. Record Q2 revenue ₹2,206 Cr (+33.44% YoY), 63% GM, 34.5% EBITDA margin (+270 bps QoQ). Guidance: >60% GM, >30% EBITDA. H1 ROCE 22.5%, Net Debt/EBITDA 1.02x.",
+                        "items": [
+                            ("Q3 FY27", "On-schedule qualification of 500,000L Laurus Bio 4 plant", "Capex", "Qualify Q3 FY27"),
+                            ("Q3 FY27", "Reversal of Q2 Sep-30 inventory build into positive H2 OCF", "Cash Flow", "Positive H2 OCF"),
+                            ("Q3 FY27", "Sustain >30% EBITDA margin and >60% gross margin", "Margin", ">60% GM / >30% EBITDA"),
+                            ("Q1 FY28", "Commercial supplies start from Laurus Bio 4", "Capex", "Commercial start"),
+                            ("Mid-2027", "KRKA JV validations", "Pipeline", "Validation complete"),
+                        ],
+                        "update": ("Q2 FY27", "Record Q2 revenue ₹2,206 Cr (+33.44% YoY); CDMO ₹875 Cr (+86% YoY); EBITDA margin 34.5%; Net Debt/EBITDA 1.02x.", "Bullish"),
+                    },
+                    {
+                        "name": "Mankind Pharma",
+                        "ticker": "MANKIND",
+                        "sector": "Pharma / Specialty",
+                        "score": 88,
+                        "conviction": "High",
+                        "status": "On Track",
+                        "dated_catalysts": "Q2 revenue +17% YoY to ₹4,338 Cr; domestic ex-consumer healthcare +15.9% YoY to ₹3,428 Cr; IQVIA secondary sales +15.7% YoY (1.1x IPM, 1.2x volume outperformance). BSV specialty subsidiary sustained >20% YoY growth for 2nd straight quarter.",
+                        "capacity_drivers": "H1 capex ₹214 Cr (4.9% of revenue vs. 6%–7% FY27 guide). Q2 EBITDA ₹1,175 Cr (+27.2% YoY, 27.1% margin, +210 bps YoY: +90 bps GM, +40 bps lower R&D at 2.5% vs 3% guide, +80 bps operating leverage). Q2 PAT ₹716 Cr (+37.7% YoY). H1 OCF ₹1,819 Cr (+11.1% YoY); net debt ₹2,639 Cr (0.6x Net Debt/EBITDA), full repayment target by FY28.",
+                        "items": [
+                            ("Q3 FY27", "BSV specialty portfolio sustaining >20% YoY growth", "Pipeline", ">20% YoY"),
+                            ("Q3 FY27", "Stabilize NOWC days below 51 days & OCF/EBITDA toward ~90%", "Cash Flow", "NOWC < 51d / ~90% OCF"),
+                            ("Q3 FY27", "Net debt reduction below ₹2,639 Cr (0.6x)", "Debt", "< ₹2,639 Cr"),
+                            ("FY28", "Full acquisition-debt repayment", "Debt", "Net Debt ≈ 0"),
+                        ],
+                        "update": ("Q2 FY27", "Q2 EBITDA +27.2% YoY at 27.1% margin; PAT +37.7% YoY to ₹716 Cr; H1 OCF ₹1,819 Cr; BSV >20% YoY.", "Bullish"),
+                    },
+                    {
+                        "name": "Shaily Engineering Plastics",
+                        "ticker": "SHAILY",
+                        "sector": "MedTech / Precision Engineering",
+                        "score": 87,
+                        "conviction": "High",
+                        "status": "On Track",
+                        "dated_catalysts": "Q2 Healthcare revenue +78% YoY to ₹175 Cr (55% of revenue; H1 ₹318 Cr, +81% YoY) on GLP-1 pen-injector demand (10.4M devices in Q2 toward >36M FY guidance). Signed 2 new IP-led platform contracts, launched Toby Reusable GLP-1 auto-injector; Semiconductor Packaging trials Q3 FY27, commercial Q4 FY27.",
+                        "capacity_drivers": "Machine utilization rose to 52.5% (vs. 47.8% YoY) with operating-leverage headroom + Abu Dhabi expansion. Record Q2 revenue ₹320 Cr (+24% YoY), GM 60% (+70 bps YoY), EBITDA crossed ₹100 Cr (₹102 Cr, 31.9% margin). ROCE 41.1%, ROE 29.7%, D/E 0.2x.",
+                        "items": [
+                            ("Q3 FY27", "Q3 Semiconductor Packaging trial production milestone", "Pipeline", "Trials started"),
+                            ("Q3 FY27", "Healthcare device run-rate pacing above 36M annual guidance", "Guidance", ">36M annualized"),
+                            ("Q3 FY27", "Sequential stabilization of Consumer segment (-14% YoY in Q2)", "Margin", "QoQ stabilization"),
+                            ("Q4 FY27", "Commercial shipments for Semiconductor Packaging", "Pipeline", "Commercial ship"),
+                        ],
+                        "update": ("Q2 FY27", "Record ₹320 Cr revenue (+24% YoY); EBITDA ₹102 Cr (31.9%); Healthcare +78% YoY; 10.4M GLP-1 devices delivered.", "Bullish"),
+                    },
+                    {
+                        "name": "Sai Life Sciences",
+                        "ticker": "SAILIFE",
+                        "sector": "CDMO / CRO",
+                        "score": 86,
+                        "conviction": "High",
+                        "status": "On Track",
+                        "dated_catalysts": "Q2 revenue +23% YoY (standalone ₹647.1 Cr, +18.36% QoQ); CDMO +20% YoY, CRO +28% YoY. 34 active NCE molecules (1 moved late-phase→commercial, 1 added late-phase) + integrated discovery programs with 2 large pharma customers.",
+                        "capacity_drivers": "H1 capex ₹621 Cr toward ₹1,100–₹1,300 Cr FY27 plan. 220 kL small-molecule Bidar capacity ready for FY27 revenue. Q2 utilization 67% (CRO blocks 85%–90%). New Telangana site breaks ground Q4 FY27. Q2/H1 EBITDA margin held at 28%; stronger H2 FY27 expected with Middle East solvent cost pass-throughs.",
+                        "items": [
+                            ("Q3 FY27", "Commercial batch start & revenue from 220 kL Bidar block", "Capex", "Commercial batches"),
+                            ("Q3 FY27", "CRO capacity expansion keeping pace with 85%–90% utilization", "Capex", "New CRO capacity"),
+                            ("Q3 FY27", "H2 revenue acceleration holding ~28% EBITDA margin", "Margin", "~28% EBITDA"),
+                            ("Q4 FY27", "New Telangana site groundbreaking", "Capex", "Groundbreaking"),
+                        ],
+                        "update": ("Q2 FY27", "Q2 rev +23% YoY (₹647.1 Cr standalone); EBITDA held 28%; 220 kL Bidar ready for FY27.", "On Track"),
+                    },
+                    {
+                        "name": "Max Healthcare Institute",
+                        "ticker": "MAXHEALTH",
+                        "sector": "Healthcare / Hospitals",
+                        "score": 85,
+                        "conviction": "High",
+                        "status": "On Track",
+                        "dated_catalysts": "Q2 network gross revenue +20% YoY (+8% QoQ) to ₹3,219 Cr (H1 ₹6,200 Cr, +18% YoY). Occupied bed days +13% YoY, ARPP +8% YoY to ₹2.31 lakhs (institutional share trimmed 34%→29%).",
+                        "capacity_drivers": "77% occupancy despite +14% YoY operational beds (6,200 total beds in H1, +20% YoY). Max Smart 260 new beds broke even in 3 months (140 beds remaining post-Diwali). ₹415 Cr approved for 209 brownfield beds (18–24m); 400 beds at Zirakpur/Mohali by Dec 2027. H1 op EBITDA ₹1,524 Cr (25.9%), FCF ₹897 Cr.",
+                        "items": [
+                            ("Q3 FY27", "Commission remaining 140 beds at Max Smart & ease Saket EBITDA drag", "Capex", "140 beds live"),
+                            ("Q3 FY27", "Maintain ~77% network occupancy as brownfield beds scale", "Margin", "~77% occupancy"),
+                            ("Q3 FY27", "ARPP growth above ₹2.31 lakhs with institutional share ≤29%", "Margin", "ARPP > ₹2.31L"),
+                            ("Dec 2027", "400 beds at Zirakpur/Mohali commission", "Capex", "400 beds live"),
+                        ],
+                        "update": ("Q2 FY27", "Gross revenue ₹3,219 Cr (+20% YoY); 77% occupancy; ARPP ₹2.31L; H1 op EBITDA ₹1,524 Cr (25.9%).", "Bullish"),
+                    },
+                ]
+                for c in seed_companies:
+                    cur = conn.execute(
+                        """
+                        INSERT INTO companies (name, ticker, sector, score, conviction, status, dated_catalysts, capacity_drivers, created_at, updated_at)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (c["name"], c["ticker"], c["sector"], c["score"], c["conviction"], c["status"],
+                         c["dated_catalysts"], c["capacity_drivers"], now, now),
+                    )
+                    cid = cur.lastrowid
+                    for tq, title, cat, tmet in c["items"]:
+                        conn.execute(
+                            """
+                            INSERT INTO catalysts (company_id, target_quarter, title, category, target_metric, actual_value, status, due_date, created_at, updated_at)
+                            VALUES (?, ?, ?, ?, ?, '', 'Pending', '', ?, ?)
+                            """,
+                            (cid, tq, title, cat, tmet, now, now),
+                        )
+                    uq, usum, uverd = c["update"]
+                    conn.execute(
+                        """
+                        INSERT INTO catalyst_updates (company_id, quarter, entry_date, summary, verdict, created_at)
+                        VALUES (?, ?, ?, ?, ?, ?)
+                        """,
+                        (cid, uq, today, usum, uverd, now),
+                    )
+            conn.commit()
+        finally:
+            conn.close()
+
+
+def fetch_catalysts_payload(db_path: str = CATALYST_DB_PATH) -> dict:
+    with CATALYST_DB_LOCK:
+        conn = get_catalyst_connection(db_path)
+        try:
+            companies = [dict(r) for r in conn.execute("SELECT * FROM companies ORDER BY score DESC, name ASC").fetchall()]
+            items = [dict(r) for r in conn.execute("SELECT * FROM catalysts ORDER BY id ASC").fetchall()]
+            updates = [dict(r) for r in conn.execute("SELECT * FROM catalyst_updates ORDER BY entry_date DESC, id DESC").fetchall()]
+        finally:
+            conn.close()
+    items_by_co = {}
+    for it in items:
+        items_by_co.setdefault(it["company_id"], []).append(it)
+    updates_by_co = {}
+    for up in updates:
+        updates_by_co.setdefault(up["company_id"], []).append(up)
+    for c in companies:
+        c["items"] = items_by_co.get(c["id"], [])
+        c["updates"] = updates_by_co.get(c["id"], [])
+    return {"db_path": db_path, "companies": companies}
 
 
 def get_connection(db_path: str = DB_PATH) -> sqlite3.Connection:
@@ -2400,6 +2713,419 @@ UNIFIED_APP_PAGE = r"""<!DOCTYPE html>
     }
     .bm-controls { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-bottom: 12px; }
     .bm-controls .input { flex: 1; min-width: 220px; }
+    /* =====================================================================
+       VIEW 5: Prompt Library (SQLite-synced)
+       ===================================================================== */
+    .pr-toolbar {
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      align-items: center;
+      gap: 10px;
+      margin-bottom: 10px;
+    }
+    .pr-filters {
+      display: grid;
+      grid-template-columns: minmax(180px, 2fr) repeat(3, minmax(120px, 1fr)) auto;
+      gap: 8px;
+      margin-bottom: 10px;
+      align-items: center;
+    }
+    @media (max-width: 980px) { .pr-filters { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+    @media (max-width: 560px) { .pr-filters { grid-template-columns: 1fr; } }
+    .pr-tag-bar {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+      margin-bottom: 12px;
+      align-items: center;
+    }
+    .pr-tag-chip {
+      border: 1px solid var(--border);
+      background: var(--surface);
+      color: var(--text-secondary);
+      border-radius: 999px;
+      padding: 3px 10px;
+      font-size: 0.72rem;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    .pr-tag-chip:hover { border-color: var(--accent); color: var(--accent); }
+    .pr-tag-chip.is-active { background: var(--accent); color: #fff; border-color: var(--accent); }
+    .pr-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fill, minmax(330px, 1fr));
+      gap: 12px;
+    }
+    @media (max-width: 768px) { .pr-grid { grid-template-columns: 1fr; } }
+    .pr-card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 12px 14px;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      box-shadow: var(--shadow-sm);
+    }
+    .pr-card.is-pinned { border-color: var(--amber); border-left: 4px solid var(--amber); }
+    .pr-card-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 8px; }
+    .pr-card-title { font-size: 0.94rem; font-weight: 700; color: var(--text); line-height: 1.3; }
+    .pr-pin-btn {
+      background: transparent;
+      border: 1px solid var(--border-subtle);
+      border-radius: 6px;
+      cursor: pointer;
+      font-size: 0.95rem;
+      line-height: 1;
+      padding: 3px 6px;
+      color: var(--muted);
+      flex-shrink: 0;
+    }
+    .pr-pin-btn.is-pinned { color: var(--amber); border-color: var(--amber); background: var(--amber-soft); }
+    .pr-meta { display: flex; flex-wrap: wrap; gap: 5px; align-items: center; }
+    .pr-preview {
+      margin: 0;
+      padding: 8px 10px;
+      background: var(--bg);
+      border: 1px solid var(--border-subtle);
+      border-radius: 7px;
+      font-family: var(--font-mono);
+      font-size: 0.75rem;
+      color: var(--text-secondary);
+      line-height: 1.45;
+      white-space: pre-wrap;
+      word-break: break-word;
+      display: -webkit-box;
+      -webkit-line-clamp: 5;
+      -webkit-box-orient: vertical;
+      overflow: hidden;
+    }
+    .pr-notes { font-size: 0.74rem; color: var(--muted); }
+    .pr-tags { display: flex; flex-wrap: wrap; gap: 4px; }
+    .pr-tag {
+      font-size: 0.68rem;
+      padding: 1px 7px;
+      border-radius: 999px;
+      background: var(--surface-alt);
+      border: 1px solid var(--border-subtle);
+      color: var(--text-secondary);
+      cursor: pointer;
+    }
+    .pr-tag:hover { border-color: var(--accent); color: var(--accent); }
+    .pr-card-foot {
+      margin-top: auto;
+      padding-top: 6px;
+      border-top: 1px solid var(--border-subtle);
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      align-items: center;
+      gap: 6px;
+    }
+    .pr-used { font-size: 0.7rem; color: var(--muted); font-family: var(--font-mono); }
+
+    /* =====================================================================
+       VIEW 6: Stock Inflection & Catalyst Tracker (separate catalysts.db)
+       ===================================================================== */
+    .cat-kpis {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(145px, 1fr));
+      gap: 10px;
+      margin-bottom: 12px;
+    }
+    .cat-kpi {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-left: 3px solid var(--accent);
+      border-radius: 10px;
+      padding: 10px 14px;
+    }
+    .cat-kpi.k-green { border-left-color: var(--green); }
+    .cat-kpi.k-amber { border-left-color: var(--amber); }
+    .cat-kpi.k-red { border-left-color: var(--red); }
+    .cat-kpi strong { display: block; font-size: 1.25rem; font-family: var(--font-mono); }
+    .cat-kpi span { font-size: 0.72rem; color: var(--muted); }
+    .cat-filters {
+      display: grid;
+      grid-template-columns: minmax(180px, 2fr) repeat(2, minmax(130px, 1fr)) auto;
+      gap: 8px;
+      margin-bottom: 12px;
+      align-items: center;
+    }
+    @media (max-width: 820px) { .cat-filters { grid-template-columns: 1fr 1fr; } }
+    @media (max-width: 520px) { .cat-filters { grid-template-columns: 1fr; } }
+    .cat-list { display: grid; gap: 12px; }
+    .cat-card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 14px 16px;
+      display: grid;
+      gap: 10px;
+      box-shadow: var(--shadow-sm);
+    }
+    .cat-card.st-on-track { border-left: 4px solid var(--green); }
+    .cat-card.st-delayed { border-left: 4px solid var(--amber); }
+    .cat-card.st-thesis-broken { border-left: 4px solid var(--red); }
+    .cat-card-head {
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      align-items: flex-start;
+      gap: 10px;
+    }
+    .cat-score-badge {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      min-width: 54px;
+      padding: 4px 8px;
+      border-radius: 8px;
+      background: var(--accent-soft);
+      color: var(--accent);
+      font-family: var(--font-mono);
+      font-weight: 800;
+      font-size: 0.92rem;
+    }
+    .cat-notes-details {
+      background: var(--bg);
+      border: 1px solid var(--border-subtle);
+      border-radius: 10px;
+      overflow: hidden;
+    }
+    .cat-notes-details > summary {
+      cursor: pointer;
+      list-style: none;
+      padding: 8px 12px;
+      font-size: 0.78rem;
+      font-weight: 700;
+      color: var(--text);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      user-select: none;
+      background: var(--surface-alt);
+    }
+    .cat-notes-details > summary::-webkit-details-marker { display: none; }
+    .cat-notes-details[open] > summary { border-bottom: 1px solid var(--border-subtle); }
+    .cat-notes-body { padding: 12px 14px; }
+    .cat-md {
+      font-size: 0.84rem;
+      line-height: 1.52;
+      color: var(--text);
+      overflow-wrap: break-word;
+    }
+    .cat-md h1, .cat-md h2, .cat-md h3 {
+      margin: 12px 0 6px;
+      line-height: 1.3;
+      color: var(--text);
+    }
+    .cat-md h1:first-child, .cat-md h2:first-child, .cat-md h3:first-child { margin-top: 0; }
+    .cat-md h1 { font-size: 1.06rem; border-bottom: 1px solid var(--border-subtle); padding-bottom: 4px; }
+    .cat-md h2 { font-size: 0.94rem; color: var(--accent); }
+    .cat-md h3 { font-size: 0.86rem; }
+    .cat-md p { margin: 0 0 7px; }
+    .cat-md ul, .cat-md ol { margin: 4px 0 9px; padding-left: 20px; display: grid; gap: 3px; }
+    .cat-md blockquote {
+      margin: 6px 0 9px;
+      padding: 6px 10px;
+      border-left: 3px solid var(--accent);
+      background: var(--surface-alt);
+      border-radius: 0 6px 6px 0;
+      color: var(--muted);
+      font-size: 0.81rem;
+    }
+    .cat-md code {
+      font-family: var(--font-mono);
+      font-size: 0.78em;
+      background: var(--surface-alt);
+      border: 1px solid var(--border-subtle);
+      padding: 1px 4px;
+      border-radius: 4px;
+    }
+    .cat-md hr { border: 0; border-top: 1px solid var(--border-subtle); margin: 10px 0; }
+    .cat-md-table-wrap {
+      overflow-x: auto;
+      margin: 8px 0 10px;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+    }
+    .cat-md table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 0.79rem;
+      background: var(--surface);
+    }
+    .cat-md th, .cat-md td {
+      padding: 6px 9px;
+      text-align: left;
+      border-bottom: 1px solid var(--border-subtle);
+      border-right: 1px solid var(--border-subtle);
+      vertical-align: top;
+    }
+    .cat-md th:last-child, .cat-md td:last-child { border-right: 0; }
+    .cat-md tr:last-child td { border-bottom: 0; }
+    .cat-md thead th {
+      background: var(--surface-alt);
+      font-weight: 700;
+      font-size: 0.75rem;
+      text-transform: none;
+      white-space: nowrap;
+    }
+    .cat-md tbody tr:nth-child(even) td { background: color-mix(in srgb, var(--surface-alt) 45%, transparent); }
+    .cat-notes-toolbar {
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      align-items: center;
+      gap: 8px;
+      margin-bottom: 8px;
+    }
+    .cat-notes-grid-modal {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 12px;
+      min-height: 400px;
+    }
+    .cat-notes-grid-modal.mode-edit { grid-template-columns: 1fr; }
+    .cat-notes-grid-modal.mode-edit #cat-notes-preview-wrap { display: none; }
+    .cat-notes-grid-modal.mode-preview { grid-template-columns: 1fr; }
+    #cat-notes-editor-wrap { display: grid; }
+    .cat-notes-grid-modal.mode-preview #cat-notes-editor-wrap,
+    #cat-notes-modal.is-preview-fullscreen #cat-notes-editor-wrap { display: none !important; }
+    #cat-notes-modal {
+      width: min(1020px, 96vw);
+      max-height: 92vh;
+      box-sizing: border-box;
+    }
+    #cat-notes-modal.is-preview-fullscreen {
+      width: 100vw;
+      max-width: 100vw;
+      height: 100vh;
+      max-height: 100vh;
+      margin: 0;
+      border-radius: 0;
+      border: 0;
+      padding: 16px 24px;
+    }
+    #cat-notes-modal.is-preview-fullscreen[open] {
+      display: flex;
+      flex-direction: column;
+    }
+    #cat-notes-modal.is-preview-fullscreen .cat-notes-toolbar {
+      display: none;
+    }
+    #cat-notes-modal.is-preview-fullscreen #cat-notes-grid {
+      flex: 1;
+      min-height: 0;
+      display: flex;
+      flex-direction: column;
+    }
+    #cat-notes-modal.is-preview-fullscreen #cat-notes-preview-wrap {
+      flex: 1;
+      min-height: 0;
+      max-height: none;
+      padding: 22px 28px;
+      border-radius: 12px;
+    }
+    #cat-notes-modal.is-preview-fullscreen #cat-notes-preview {
+      max-width: 1040px;
+      margin: 0 auto;
+      font-size: 0.94rem;
+      line-height: 1.65;
+    }
+    #cat-notes-modal.is-preview-fullscreen #cat-notes-preview h1 { font-size: 1.38rem; }
+    #cat-notes-modal.is-preview-fullscreen #cat-notes-preview h2 { font-size: 1.14rem; margin-top: 18px; }
+    #cat-notes-modal.is-preview-fullscreen #cat-notes-preview h3 { font-size: 0.98rem; }
+    #cat-notes-modal.is-preview-fullscreen #cat-notes-preview table { font-size: 0.87rem; }
+    #cat-notes-modal.is-preview-fullscreen #cat-notes-preview th,
+    #cat-notes-modal.is-preview-fullscreen #cat-notes-preview td { padding: 8px 12px; }
+    @media (max-width: 820px) {
+      .cat-notes-grid-modal { grid-template-columns: 1fr; min-height: 280px; }
+      #cat-notes-modal.is-preview-fullscreen { padding: 12px 12px; }
+      #cat-notes-modal.is-preview-fullscreen #cat-notes-preview-wrap { padding: 14px 14px; }
+    }
+    #cat-notes-input {
+      width: 100%;
+      height: 100%;
+      min-height: 360px;
+      resize: vertical;
+      font-family: var(--font-mono);
+      font-size: 0.8rem;
+      line-height: 1.5;
+    }
+    #cat-notes-preview-wrap {
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 12px 14px;
+      background: var(--bg);
+      overflow-y: auto;
+      max-height: 58vh;
+    }
+    .btn-has-notes {
+      border-color: var(--accent);
+      color: var(--accent);
+      background: var(--accent-soft);
+    }
+    .cat-notes-grid {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 10px;
+    }
+    @media (max-width: 820px) { .cat-notes-grid { grid-template-columns: 1fr; } }
+    .cat-note-box {
+      background: var(--bg);
+      border: 1px solid var(--border-subtle);
+      border-radius: 8px;
+      padding: 9px 11px;
+      font-size: 0.8rem;
+      line-height: 1.45;
+      color: var(--text-secondary);
+    }
+    .cat-note-box strong {
+      display: block;
+      font-size: 0.7rem;
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+      color: var(--muted);
+      margin-bottom: 4px;
+    }
+    .cat-items { display: grid; gap: 6px; }
+    .cat-item-row {
+      display: grid;
+      grid-template-columns: 82px minmax(0, 1fr) 115px 150px auto;
+      gap: 8px;
+      align-items: center;
+      padding: 7px 10px;
+      border-radius: 8px;
+      border: 1px solid var(--border-subtle);
+      background: var(--surface-alt);
+      font-size: 0.8rem;
+    }
+    .cat-item-row.st-verified { background: var(--green-soft); border-color: var(--green); }
+    .cat-item-row.st-delayed { background: var(--amber-soft); border-color: var(--amber); }
+    .cat-item-row.st-missed { background: var(--red-soft); border-color: var(--red); }
+    @media (max-width: 960px) {
+      .cat-item-row { grid-template-columns: 1fr; gap: 5px; }
+    }
+    .cat-updates {
+      display: grid;
+      gap: 5px;
+      padding-top: 6px;
+      border-top: 1px solid var(--border-subtle);
+    }
+    .cat-update-row {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: baseline;
+      gap: 8px;
+      font-size: 0.79rem;
+      padding: 5px 8px;
+      background: var(--bg);
+      border-radius: 6px;
+    }
     .bm-filter-bar { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 10px; margin-bottom: 14px; }
     .bm-folder-stack { display: grid; gap: 10px; }
     .bm-folder {
@@ -2550,6 +3276,12 @@ UNIFIED_APP_PAGE = r"""<!DOCTYPE html>
         </button>
         <button type="button" class="nav-tab" data-view="batches" onclick="switchView('batches')">
           Batches <span class="nav-count" id="nav-bt-count">0</span>
+        </button>
+        <button type="button" class="nav-tab" data-view="catalysts" onclick="switchView('catalysts')">
+          Catalysts <span class="nav-count" id="nav-cat-count">0</span>
+        </button>
+        <button type="button" class="nav-tab" data-view="prompts" onclick="switchView('prompts')">
+          Prompts <span class="nav-count" id="nav-pr-count">0</span>
         </button>
         <button type="button" class="nav-tab" data-view="bookmarks" onclick="switchView('bookmarks')">
           Bookmarks <span class="nav-count" id="nav-bm-count">0</span>
@@ -3112,6 +3844,96 @@ UNIFIED_APP_PAGE = r"""<!DOCTYPE html>
       <div id="bt-list" class="bt-list"></div>
     </section>
 
+    <!-- ==================== VIEW 6: STOCK INFLECTION & CATALYST TRACKER ==================== -->
+    <section id="view-catalysts" class="view-pane" hidden>
+      <div class="cat-kpis">
+        <div class="cat-kpi"><strong id="cat-kpi-total">0</strong><span>Tracked Companies</span></div>
+        <div class="cat-kpi"><strong id="cat-kpi-pending">0</strong><span>Pending Checkpoints</span></div>
+        <div class="cat-kpi k-green"><strong id="cat-kpi-verified">0</strong><span>Verified</span></div>
+        <div class="cat-kpi k-amber"><strong id="cat-kpi-delayed">0</strong><span>Delayed</span></div>
+        <div class="cat-kpi k-red"><strong id="cat-kpi-missed">0</strong><span>Missed</span></div>
+      </div>
+
+      <div class="panel" style="padding:14px 16px;">
+        <div class="pr-toolbar">
+          <div>
+            <strong style="font-size:1rem;">Inflection &amp; Catalyst Tracker</strong>
+            <div style="font-size:0.78rem; color:var(--muted);">Stored in dedicated SQLite database (<code>catalysts.db</code>) — isolated from bookmarks &amp; tasks.</div>
+          </div>
+          <div style="display:flex; flex-wrap:wrap; gap:6px; align-items:center;">
+            <button type="button" class="btn btn-primary btn-sm" onclick="catOpenCompanyModal()">+ Add Company</button>
+            <button type="button" class="btn btn-sm" onclick="catDrawMindMap()" title="Generate a Mind Map from the currently visible companies">✦ Draw Mind Map</button>
+            <button type="button" class="btn btn-sm" onclick="catLoad()" title="Reload from catalysts.db">↻ Refresh</button>
+          </div>
+        </div>
+
+        <div class="cat-filters">
+          <input id="cat-search" type="search" class="input" placeholder="Search company, ticker, catalyst, metric…" oninput="catRender()" />
+          <select id="cat-flt-qtr" class="select" onchange="catRender()" aria-label="Filter by quarter">
+            <option value="">All Quarters</option>
+          </select>
+          <select id="cat-flt-status" class="select" onchange="catRender()" aria-label="Filter by status">
+            <option value="">All Statuses</option>
+            <option value="On Track">On Track</option>
+            <option value="Watching">Watching</option>
+            <option value="Delayed">Delayed</option>
+            <option value="Played Out">Played Out</option>
+            <option value="Thesis Broken">Thesis Broken</option>
+          </select>
+          <select id="cat-sort" class="select" onchange="catRender()" aria-label="Sort companies">
+            <option value="score">Score (High → Low)</option>
+            <option value="name">Name (A–Z)</option>
+          </select>
+        </div>
+
+        <div id="cat-list" class="cat-list"></div>
+      </div>
+    </section>
+
+    <!-- ==================== VIEW 5: PROMPT LIBRARY ==================== -->
+    <section id="view-prompts" class="view-pane" hidden>
+      <div class="panel" style="padding:14px 16px;">
+        <div class="pr-toolbar">
+          <div>
+            <strong style="font-size:1rem;">Prompt Library</strong>
+            <div style="font-size:0.78rem; color:var(--muted);">Store, tag, search &amp; reuse AI prompts with <code>{{variables}}</code>. Synced to SQLite across desktop &amp; mobile.</div>
+          </div>
+          <div style="display:flex; flex-wrap:wrap; gap:6px; align-items:center;">
+            <button type="button" class="btn btn-primary btn-sm" onclick="prOpenModal()">+ New Prompt</button>
+            <button type="button" class="btn btn-sm" onclick="prLoadStarters()" title="Add starter prompts">Load Starters</button>
+            <button type="button" class="btn btn-sm" onclick="prExportJson()">Export .json</button>
+            <button type="button" class="btn btn-sm" onclick="document.getElementById('pr-import-input').click()">Import .json</button>
+            <input id="pr-import-input" type="file" accept=".json" hidden onchange="prImportJson(this)" />
+          </div>
+        </div>
+
+        <div class="pr-filters">
+          <input id="pr-search" type="search" class="input" placeholder="Search title, prompt text, tags, category…" oninput="prRender()" />
+          <select id="pr-flt-cat" class="select" onchange="prRender()" aria-label="Filter by category">
+            <option value="">All Categories</option>
+          </select>
+          <select id="pr-flt-model" class="select" onchange="prRender()" aria-label="Filter by AI model">
+            <option value="">All Models</option>
+            <option value="Gemini">Gemini</option>
+            <option value="ChatGPT">ChatGPT</option>
+            <option value="Claude">Claude</option>
+            <option value="Any">Any</option>
+          </select>
+          <select id="pr-sort" class="select" onchange="prRender()" aria-label="Sort prompts">
+            <option value="recent">Pinned &amp; Recent</option>
+            <option value="used">Most Used</option>
+            <option value="title">Title A–Z</option>
+          </select>
+          <label style="display:inline-flex; align-items:center; gap:6px; font-size:0.8rem; font-weight:600; cursor:pointer; white-space:nowrap;">
+            <input id="pr-flt-pinned" type="checkbox" onchange="prRender()" /> Pinned only
+          </label>
+        </div>
+
+        <div id="pr-tag-bar" class="pr-tag-bar"></div>
+        <div id="pr-grid" class="pr-grid"></div>
+      </div>
+    </section>
+
     <!-- ==================== VIEW 4: TEAM BOOKMARKS ==================== -->
     <section id="view-bookmarks" class="view-pane" hidden>
       <div class="bm-header">
@@ -3301,6 +4123,7 @@ UNIFIED_APP_PAGE = r"""<!DOCTYPE html>
         <a href="https://gemini.google.com/app" target="_blank" rel="noopener" class="btn" style="text-decoration:none;">Open Gemini ↗</a>
         <div style="display:flex; gap:8px;">
           <button type="button" class="btn" onclick="document.getElementById('mm-ai-modal').close()">Close</button>
+          <button type="button" class="btn" onclick="mmSaveAiPromptToLibrary()">Save to Library</button>
           <button type="button" class="btn btn-primary" onclick="mmCopyAiPrompt()">Copy Prompt</button>
         </div>
       </div>
@@ -3460,6 +4283,264 @@ UNIFIED_APP_PAGE = r"""<!DOCTYPE html>
   </dialog>
 
   <div id="ctx-menu" class="ctx-menu" role="menu"></div>
+  <!-- Prompt Library: Create / Edit Modal -->
+  <dialog id="pr-edit-modal" style="width:min(680px, 94vw);">
+    <h2 id="pr-edit-title">New Prompt</h2>
+    <form onsubmit="prSave(event)" style="display:grid; gap:10px;">
+      <input type="hidden" id="pr-id" />
+      <div class="field">
+        <label class="field-label" for="pr-title">Title *</label>
+        <input id="pr-title" class="input" required placeholder="e.g., System Architecture Trade-off Review" />
+      </div>
+      <div class="row-3">
+        <div class="field">
+          <label class="field-label" for="pr-cat">Category</label>
+          <input id="pr-cat" class="input" list="pr-cat-list" placeholder="e.g., Architecture" />
+          <datalist id="pr-cat-list">
+            <option value="Architecture"></option>
+            <option value="Coding"></option>
+            <option value="Research"></option>
+            <option value="Strategy"></option>
+            <option value="Writing"></option>
+            <option value="Productivity"></option>
+            <option value="Investing"></option>
+            <option value="General"></option>
+          </datalist>
+        </div>
+        <div class="field">
+          <label class="field-label" for="pr-model">Target AI</label>
+          <select id="pr-model" class="select">
+            <option value="Any">Any</option>
+            <option value="Gemini">Gemini</option>
+            <option value="ChatGPT">ChatGPT</option>
+            <option value="Claude">Claude</option>
+          </select>
+        </div>
+        <div class="field">
+          <label class="field-label" for="pr-tags">Tags (comma-separated)</label>
+          <input id="pr-tags" class="input" placeholder="design, review, c++" />
+        </div>
+      </div>
+      <div class="field">
+        <label class="field-label" for="pr-body">Prompt Template * <span style="font-weight:400; color:var(--muted);">(use <code>{{variable}}</code> for quick-fill placeholders)</span></label>
+        <textarea id="pr-body" class="textarea" rows="10" required style="font-family:var(--font-mono); font-size:0.8rem; line-height:1.45;" oninput="prUpdateVarHint()" placeholder="Act as a senior staff engineer. Review {{system}} for latency bottlenecks, failure modes, and concrete fixes..."></textarea>
+        <div id="pr-var-hint" style="font-size:0.74rem; color:var(--muted);"></div>
+      </div>
+      <div class="field">
+        <label class="field-label" for="pr-notes">Notes / Output Tips (optional)</label>
+        <input id="pr-notes" class="input" placeholder="Best used with attached logs or spec doc…" />
+      </div>
+      <div class="modal-actions" style="justify-content:space-between; flex-wrap:wrap; gap:8px;">
+        <label style="display:inline-flex; align-items:center; gap:6px; font-size:0.82rem; cursor:pointer;">
+          <input id="pr-pinned" type="checkbox" /> Pin to top
+        </label>
+        <div style="display:flex; gap:8px;">
+          <button type="button" class="btn" onclick="document.getElementById('pr-edit-modal').close()">Cancel</button>
+          <button type="submit" class="btn btn-primary">Save Prompt</button>
+        </div>
+      </div>
+    </form>
+  </dialog>
+
+  <!-- Prompt Library: Quick-Fill Variables Modal -->
+  <dialog id="pr-fill-modal" style="width:min(680px, 94vw);">
+    <h2 id="pr-fill-title">Fill Variables &amp; Copy</h2>
+    <div style="display:grid; gap:10px;">
+      <div id="pr-fill-inputs" style="display:grid; gap:8px;"></div>
+      <div class="field">
+        <label class="field-label" for="pr-fill-preview">Live Preview</label>
+        <textarea id="pr-fill-preview" class="textarea" rows="10" readonly style="font-family:var(--font-mono); font-size:0.8rem; line-height:1.45;"></textarea>
+      </div>
+      <div class="modal-actions" style="justify-content:space-between; flex-wrap:wrap; gap:8px;">
+        <a href="https://gemini.google.com/app" target="_blank" rel="noopener" class="btn" style="text-decoration:none;">Open Gemini ↗</a>
+        <div style="display:flex; gap:8px;">
+          <button type="button" class="btn" onclick="document.getElementById('pr-fill-modal').close()">Close</button>
+          <button type="button" class="btn btn-primary" onclick="prCopyFilled()">Copy Prompt</button>
+        </div>
+      </div>
+    </div>
+  </dialog>
+
+  <!-- Catalyst Tracker: Company Modal -->
+  <dialog id="cat-company-modal" style="width:min(680px, 94vw);">
+    <h2 id="cat-co-modal-title">Add Company</h2>
+    <form onsubmit="catSaveCompany(event)" style="display:grid; gap:10px;">
+      <input type="hidden" id="cat-co-id" />
+      <div class="row-3">
+        <div class="field">
+          <label class="field-label" for="cat-co-name">Company Name *</label>
+          <input id="cat-co-name" class="input" required placeholder="e.g., Laurus Labs" />
+        </div>
+        <div class="field">
+          <label class="field-label" for="cat-co-ticker">Ticker</label>
+          <input id="cat-co-ticker" class="input" placeholder="e.g., LAURUSLABS" />
+        </div>
+        <div class="field">
+          <label class="field-label" for="cat-co-sector">Sector</label>
+          <input id="cat-co-sector" class="input" placeholder="e.g., Pharma / CDMO" />
+        </div>
+      </div>
+      <div class="row-3">
+        <div class="field">
+          <label class="field-label" for="cat-co-score">Score (0–100)</label>
+          <input id="cat-co-score" type="number" min="0" max="100" class="input" value="80" />
+        </div>
+        <div class="field">
+          <label class="field-label" for="cat-co-conv">Conviction</label>
+          <select id="cat-co-conv" class="select">
+            <option value="High">High</option>
+            <option value="Medium">Medium</option>
+            <option value="Watch">Watch</option>
+          </select>
+        </div>
+        <div class="field">
+          <label class="field-label" for="cat-co-status">Status</label>
+          <select id="cat-co-status" class="select">
+            <option value="On Track">On Track</option>
+            <option value="Watching">Watching</option>
+            <option value="Delayed">Delayed</option>
+            <option value="Played Out">Played Out</option>
+            <option value="Thesis Broken">Thesis Broken</option>
+          </select>
+        </div>
+      </div>
+      <div class="field">
+        <label class="field-label" for="cat-co-dated">Dated Catalysts &amp; Pipeline</label>
+        <textarea id="cat-co-dated" class="textarea" rows="3"></textarea>
+      </div>
+      <div class="field">
+        <label class="field-label" for="cat-co-cap">Capacity &amp; Margin Drivers</label>
+        <textarea id="cat-co-cap" class="textarea" rows="3"></textarea>
+      </div>
+      <div class="modal-actions">
+        <button type="button" class="btn" onclick="document.getElementById('cat-company-modal').close()">Cancel</button>
+        <button type="submit" class="btn btn-primary">Save Company</button>
+      </div>
+    </form>
+  </dialog>
+
+  <!-- Catalyst Tracker: Structured Research Notes Modal -->
+  <dialog id="cat-notes-modal">
+    <div style="display:flex; flex-wrap:wrap; justify-content:space-between; align-items:center; gap:8px; margin-bottom:8px;">
+      <div style="display:flex; flex-wrap:wrap; align-items:center; gap:8px;">
+        <h2 id="cat-notes-modal-title" style="margin:0;">Company Research Notes</h2>
+        <span id="cat-notes-updated-badge" class="pill" style="display:none; font-size:0.71rem;"></span>
+      </div>
+      <div style="display:flex; gap:4px; align-items:center;">
+        <button type="button" class="btn btn-xs" id="cat-nm-edit" onclick="catSetNotesMode('edit')">Edit</button>
+        <button type="button" class="btn btn-xs btn-primary" id="cat-nm-split" onclick="catSetNotesMode('split')">Split</button>
+        <button type="button" class="btn btn-xs" id="cat-nm-preview" onclick="catSetNotesMode('preview')">Preview</button>
+      </div>
+    </div>
+    <input type="hidden" id="cat-notes-co-id" />
+    <div class="cat-notes-toolbar">
+      <div style="display:flex; flex-wrap:wrap; gap:5px; align-items:center;">
+        <span style="font-size:0.72rem; color:var(--muted); font-weight:600;">Insert:</span>
+        <button type="button" class="btn btn-xs" onclick="catInsertNotesTemplate('facts')">+ 10 Must-Know Facts</button>
+        <button type="button" class="btn btn-xs" onclick="catInsertNotesTemplate('table')">+ Table</button>
+        <button type="button" class="btn btn-xs" onclick="catInsertNotesTemplate('metrics')">+ Quarterly Grid</button>
+        <button type="button" class="btn btn-xs" onclick="catInsertNotesTemplate('thesis')">+ Bull / Bear</button>
+        <button type="button" class="btn btn-xs" onclick="catInsertNotesTemplate('checklist')">+ Next-Qtr Checklist</button>
+      </div>
+      <div style="display:flex; gap:5px;">
+        <button type="button" class="btn btn-xs" onclick="catSyncChecklistFromNotes()" title="Create checkpoints from Next-Quarter Checklist (What to Watch First)">⚡ Sync Checklist</button>
+        <button type="button" class="btn btn-xs" onclick="catCopyNotesMd()">Copy MD</button>
+        <span style="font-size:0.72rem; color:var(--muted); align-self:center;">Supports Markdown headings, lists, **bold**, and | tables |</span>
+      </div>
+    </div>
+    <div id="cat-notes-grid" class="cat-notes-grid-modal">
+      <div id="cat-notes-editor-wrap">
+        <textarea id="cat-notes-input" class="textarea" placeholder="Write formatted notes using Markdown — numbered lists for 10 Must-Know Facts, | tables | for metrics, ## headings, **bold**, > callouts…" oninput="catUpdateNotesPreview()"></textarea>
+      </div>
+      <div id="cat-notes-preview-wrap">
+        <div id="cat-notes-preview" class="cat-md"></div>
+      </div>
+    </div>
+    <div class="modal-actions" style="margin-top:10px;">
+      <button type="button" class="btn" onclick="document.getElementById('cat-notes-modal').close()">Close</button>
+      <button type="button" class="btn btn-primary" onclick="catSaveNotes()">Save Notes</button>
+    </div>
+  </dialog>
+
+  <!-- Catalyst Tracker: Checkpoint Modal -->
+  <dialog id="cat-item-modal" style="width:min(560px, 94vw);">
+    <h2>Add Verification Checkpoint</h2>
+    <form onsubmit="catSaveItem(event)" style="display:grid; gap:10px;">
+      <input type="hidden" id="cat-it-co-id" />
+      <div class="row-2">
+        <div class="field">
+          <label class="field-label" for="cat-it-qtr">Target Quarter *</label>
+          <input id="cat-it-qtr" class="input" required placeholder="e.g., Q3 FY27" />
+        </div>
+        <div class="field">
+          <label class="field-label" for="cat-it-cat">Category</label>
+          <select id="cat-it-cat" class="select">
+            <option value="Capex">Capex</option>
+            <option value="Pipeline">Pipeline</option>
+            <option value="Margin">Margin</option>
+            <option value="Cash Flow">Cash Flow</option>
+            <option value="Debt">Debt</option>
+            <option value="Guidance">Guidance</option>
+            <option value="Regulatory">Regulatory</option>
+          </select>
+        </div>
+      </div>
+      <div class="field">
+        <label class="field-label" for="cat-it-title">Checkpoint / Milestone *</label>
+        <input id="cat-it-title" class="input" required placeholder="e.g., Qualification of 500,000L Bio 4 plant" />
+      </div>
+      <div class="row-2">
+        <div class="field">
+          <label class="field-label" for="cat-it-target">Target Metric</label>
+          <input id="cat-it-target" class="input" placeholder="e.g., >30% EBITDA margin" />
+        </div>
+        <div class="field">
+          <label class="field-label" for="cat-it-due">Due Date (optional)</label>
+          <input id="cat-it-due" type="date" class="input" />
+        </div>
+      </div>
+      <div class="modal-actions">
+        <button type="button" class="btn" onclick="document.getElementById('cat-item-modal').close()">Cancel</button>
+        <button type="submit" class="btn btn-primary">Add Checkpoint</button>
+      </div>
+    </form>
+  </dialog>
+
+  <!-- Catalyst Tracker: Quarterly Update Modal -->
+  <dialog id="cat-update-modal" style="width:min(560px, 94vw);">
+    <h2>Log Quarterly / Filing Update</h2>
+    <form onsubmit="catSaveUpdate(event)" style="display:grid; gap:10px;">
+      <input type="hidden" id="cat-up-co-id" />
+      <div class="row-3">
+        <div class="field">
+          <label class="field-label" for="cat-up-qtr">Quarter</label>
+          <input id="cat-up-qtr" class="input" placeholder="e.g., Q3 FY27" />
+        </div>
+        <div class="field">
+          <label class="field-label" for="cat-up-date">Date</label>
+          <input id="cat-up-date" type="date" class="input" required />
+        </div>
+        <div class="field">
+          <label class="field-label" for="cat-up-verdict">Verdict</label>
+          <select id="cat-up-verdict" class="select">
+            <option value="Bullish">Bullish</option>
+            <option value="On Track">On Track</option>
+            <option value="Mixed">Mixed</option>
+            <option value="Red Flag">Red Flag</option>
+          </select>
+        </div>
+      </div>
+      <div class="field">
+        <label class="field-label" for="cat-up-summary">Update Summary *</label>
+        <textarea id="cat-up-summary" class="textarea" rows="4" required placeholder="Numbers, concall commentary, thesis confirmation or risk…"></textarea>
+      </div>
+      <div class="modal-actions">
+        <button type="button" class="btn" onclick="document.getElementById('cat-update-modal').close()">Cancel</button>
+        <button type="submit" class="btn btn-primary">Save Update</button>
+      </div>
+    </form>
+  </dialog>
+
   <div id="toast" class="toast"></div>
   <div id="files-backdrop" class="files-backdrop" onclick="fsCloseDrawer()"></div>
 
@@ -3651,6 +4732,7 @@ UNIFIED_APP_PAGE = r"""<!DOCTYPE html>
           mermaidCode: ''
         },
         batches: [],
+        prompts: [],
         planner: {
           selectedDate: todayStr(),
           calendarRange: 'workday',
@@ -3683,6 +4765,7 @@ UNIFIED_APP_PAGE = r"""<!DOCTYPE html>
           map: ws.map,
           diagram: ws.diagram,
           batches: ws.batches,
+          prompts: ws.prompts,
           planner: ws.planner
         };
       }
@@ -3692,6 +4775,7 @@ UNIFIED_APP_PAGE = r"""<!DOCTYPE html>
         if (parsed.map?.rootId && parsed.map?.nodes) ws.map = parsed.map;
         if (parsed.diagram?.nodes) ws.diagram = parsed.diagram;
         if (Array.isArray(parsed.batches)) ws.batches = parsed.batches;
+        if (Array.isArray(parsed.prompts)) ws.prompts = parsed.prompts;
         if (parsed.planner) {
           ws.planner = {
             ...ws.planner,
@@ -3731,6 +4815,8 @@ UNIFIED_APP_PAGE = r"""<!DOCTYPE html>
           plRenderAll();
         } else if (ws.activeView === 'batches') {
           btRender();
+        } else if (ws.activeView === 'prompts') {
+          prRender();
         }
       }
 
@@ -3861,9 +4947,9 @@ UNIFIED_APP_PAGE = r"""<!DOCTYPE html>
       };
 
       window.switchView = function (view) {
-        if (!['mindmap', 'diagrams', 'planner', 'batches', 'bookmarks'].includes(view)) view = 'mindmap';
+        if (!['mindmap', 'diagrams', 'planner', 'batches', 'prompts', 'catalysts', 'bookmarks'].includes(view)) view = 'mindmap';
         ws.activeView = view;
-        ['mindmap', 'diagrams', 'planner', 'batches', 'bookmarks'].forEach(v => {
+        ['mindmap', 'diagrams', 'planner', 'batches', 'prompts', 'catalysts', 'bookmarks'].forEach(v => {
           document.getElementById(`view-${v}`).hidden = v !== view;
         });
         document.querySelectorAll('.nav-tab').forEach(btn => {
@@ -3874,6 +4960,8 @@ UNIFIED_APP_PAGE = r"""<!DOCTYPE html>
         if (view === 'diagrams') { dgRenderAll(); fsRenderPanels(); }
         if (view === 'planner') { plRenderAll(); }
         if (view === 'batches') { btRender(); }
+        if (view === 'prompts') { prRender(); }
+        if (view === 'catalysts') { catLoad(); }
         if (view === 'bookmarks') { bmRender(); }
         saveWs();
       };
@@ -3884,6 +4972,10 @@ UNIFIED_APP_PAGE = r"""<!DOCTYPE html>
         document.getElementById('nav-dg-count').textContent = String(ws.diagram.nodes.length);
         document.getElementById('nav-pl-count').textContent = String(ws.planner.todos.filter(t => !t.done).length);
         document.getElementById('nav-bt-count').textContent = String((ws.batches || []).length);
+        const prCnt = document.getElementById('nav-pr-count');
+        if (prCnt) prCnt.textContent = String((ws.prompts || []).length);
+        const catCnt = document.getElementById('nav-cat-count');
+        if (catCnt) catCnt.textContent = String((catData || []).length);
         document.getElementById('nav-bm-count').textContent = String(bookmarks.length);
       }
 
@@ -7389,6 +8481,1095 @@ UNIFIED_APP_PAGE = r"""<!DOCTYPE html>
       };
 
       // ===================================================================
+      // Prompt Library (SQLite-synced, variables, tags, usage tracking)
+      // ===================================================================
+      let prActiveTag = '';
+      let prFillPromptId = null;
+
+      function prExtractVars(text) {
+        const found = [];
+        const re = /\{\{\s*([a-zA-Z0-9_ .-]+?)\s*\}\}/g;
+        let m;
+        while ((m = re.exec(String(text || ''))) !== null) {
+          const name = m[1].trim();
+          if (name && !found.includes(name)) found.push(name);
+        }
+        return found;
+      }
+
+      function prStarterPrompts() {
+        const now = Date.now();
+        return [
+          {
+            id: uid('pr'),
+            title: 'Architecture & Trade-off Review',
+            category: 'Architecture',
+            model: 'Gemini',
+            tags: ['architecture', 'review', 'design'],
+            body: 'Act as a Principal Engineer. Review {{system_or_component}} for:\n1. Latency & scalability bottlenecks\n2. Single points of failure & operational risks\n3. Simpler alternatives with clear trade-offs\n4. Top 3 concrete changes ranked by impact\n\nConstraints: {{constraints}}',
+            notes: 'Attach a diagram export (.mmd) or design doc for sharper feedback.',
+            pinned: true,
+            usedCount: 0,
+            createdAt: now,
+            updatedAt: now
+          },
+          {
+            id: uid('pr'),
+            title: 'Deep Research Brief',
+            category: 'Research',
+            model: 'Gemini',
+            tags: ['research', 'analysis'],
+            body: 'Research {{topic}} thoroughly and produce a crisp brief with:\n- Executive summary (3 bullets)\n- Key numbers, benchmarks, or verified facts\n- Main risks, counter-arguments, and open questions\n- Actionable next steps tailored to {{goal}}',
+            notes: 'Works well right after brainstorming in Mind Map.',
+            pinned: false,
+            usedCount: 0,
+            createdAt: now - 1000,
+            updatedAt: now - 1000
+          },
+          {
+            id: uid('pr'),
+            title: 'Code Review & Refactor Plan',
+            category: 'Coding',
+            model: 'Any',
+            tags: ['coding', 'refactor', 'bugs'],
+            body: 'Review the following {{language}} code for bugs, edge cases, readability, and performance issues. Suggest the minimal safest refactor first, and explain why each change matters:\n\n{{code}}',
+            notes: 'Paste a focused function or module instead of an entire repo.',
+            pinned: false,
+            usedCount: 0,
+            createdAt: now - 2000,
+            updatedAt: now - 2000
+          }
+        ];
+      }
+
+      window.prLoadStarters = function () {
+        if (!Array.isArray(ws.prompts)) ws.prompts = [];
+        const existingTitles = new Set(ws.prompts.map(p => String(p.title || '').toLowerCase()));
+        const added = prStarterPrompts().filter(p => !existingTitles.has(p.title.toLowerCase()));
+        if (!added.length) { showToast('Starter prompts are already in your library.'); return; }
+        ws.prompts = [...added, ...ws.prompts];
+        updateNavCounts();
+        prRender();
+        saveWs();
+        showToast(`Added ${added.length} starter prompt${added.length > 1 ? 's' : ''}`);
+      };
+
+      window.prUpdateVarHint = function () {
+        const body = document.getElementById('pr-body')?.value || '';
+        const vars = prExtractVars(body);
+        const hint = document.getElementById('pr-var-hint');
+        if (!hint) return;
+        hint.textContent = vars.length ? `Detected variables: ${vars.map(v => '{{' + v + '}}').join(', ')}` : 'Tip: wrap reusable placeholders in {{double_braces}} for quick-fill.';
+      };
+
+      window.prOpenModal = function (id) {
+        const p = id ? (ws.prompts || []).find(x => x.id === id) : null;
+        document.getElementById('pr-edit-title').textContent = p ? 'Edit Prompt' : 'New Prompt';
+        document.getElementById('pr-id').value = p ? p.id : '';
+        document.getElementById('pr-title').value = p ? (p.title || '') : '';
+        document.getElementById('pr-cat').value = p ? (p.category || 'General') : 'General';
+        document.getElementById('pr-model').value = p ? (p.model || 'Any') : 'Gemini';
+        document.getElementById('pr-tags').value = p ? (p.tags || []).join(', ') : '';
+        document.getElementById('pr-body').value = p ? (p.body || '') : '';
+        document.getElementById('pr-notes').value = p ? (p.notes || '') : '';
+        document.getElementById('pr-pinned').checked = !!(p && p.pinned);
+        prUpdateVarHint();
+        document.getElementById('pr-edit-modal').showModal();
+      };
+
+      window.prSave = function (e) {
+        e.preventDefault();
+        if (!Array.isArray(ws.prompts)) ws.prompts = [];
+        const id = document.getElementById('pr-id').value;
+        const title = document.getElementById('pr-title').value.trim();
+        const body = document.getElementById('pr-body').value.trim();
+        if (!title || !body) return;
+        const category = document.getElementById('pr-cat').value.trim() || 'General';
+        const model = document.getElementById('pr-model').value || 'Any';
+        const tags = document.getElementById('pr-tags').value
+          .split(',')
+          .map(s => s.trim().toLowerCase().replace(/^#+/, ''))
+          .filter(Boolean);
+        const notes = document.getElementById('pr-notes').value.trim();
+        const pinned = document.getElementById('pr-pinned').checked;
+        const now = Date.now();
+        if (id) {
+          const existing = ws.prompts.find(x => x.id === id);
+          if (existing) {
+            existing.title = title;
+            existing.category = category;
+            existing.model = model;
+            existing.tags = Array.from(new Set(tags));
+            existing.body = body;
+            existing.notes = notes;
+            existing.pinned = pinned;
+            existing.updatedAt = now;
+          }
+          showToast('Prompt updated');
+        } else {
+          ws.prompts.unshift({
+            id: uid('pr'),
+            title, category, model,
+            tags: Array.from(new Set(tags)),
+            body, notes, pinned,
+            usedCount: 0,
+            createdAt: now,
+            updatedAt: now
+          });
+          showToast('Prompt saved to library');
+        }
+        document.getElementById('pr-edit-modal').close();
+        updateNavCounts();
+        prRender();
+        saveWs();
+      };
+
+      window.prTogglePin = function (id) {
+        const p = (ws.prompts || []).find(x => x.id === id);
+        if (!p) return;
+        p.pinned = !p.pinned;
+        p.updatedAt = Date.now();
+        prRender();
+        saveWs();
+      };
+
+      window.prDuplicate = function (id) {
+        const p = (ws.prompts || []).find(x => x.id === id);
+        if (!p) return;
+        const now = Date.now();
+        ws.prompts.unshift({
+          ...p,
+          id: uid('pr'),
+          title: `${p.title} (Copy)`,
+          tags: [...(p.tags || [])],
+          pinned: false,
+          usedCount: 0,
+          createdAt: now,
+          updatedAt: now
+        });
+        updateNavCounts();
+        prRender();
+        saveWs();
+        showToast('Prompt duplicated');
+      };
+
+      window.prDelete = function (id) {
+        const p = (ws.prompts || []).find(x => x.id === id);
+        if (!p || !confirm(`Delete prompt "${p.title}"?`)) return;
+        ws.prompts = (ws.prompts || []).filter(x => x.id !== id);
+        updateNavCounts();
+        prRender();
+        saveWs();
+        showToast('Prompt deleted');
+      };
+
+      function prRecordUse(p) {
+        p.usedCount = (p.usedCount || 0) + 1;
+        p.lastUsedAt = Date.now();
+        saveWs();
+        prRender();
+      }
+
+      window.prCopyPrompt = function (id) {
+        const p = (ws.prompts || []).find(x => x.id === id);
+        if (!p) return;
+        const vars = prExtractVars(p.body);
+        if (vars.length) {
+          prOpenFill(id);
+          return;
+        }
+        navigator.clipboard.writeText(p.body).then(() => {
+          prRecordUse(p);
+          showToast('Prompt copied!');
+        }).catch(() => showToast('Copy failed — open Edit to copy manually.'));
+      };
+
+      window.prOpenFill = function (id) {
+        const p = (ws.prompts || []).find(x => x.id === id);
+        if (!p) return;
+        prFillPromptId = id;
+        const vars = prExtractVars(p.body);
+        document.getElementById('pr-fill-title').textContent = p.title;
+        const wrap = document.getElementById('pr-fill-inputs');
+        wrap.innerHTML = vars.map((v, idx) => `
+          <div class="field">
+            <label class="field-label" for="pr-fv-${idx}">${esc(v)}</label>
+            <input id="pr-fv-${idx}" data-var="${esc(v)}" class="input" placeholder="Enter ${esc(v)}…" oninput="prUpdateFillPreview()" />
+          </div>
+        `).join('');
+        prUpdateFillPreview();
+        document.getElementById('pr-fill-modal').showModal();
+      };
+
+      window.prUpdateFillPreview = function () {
+        const p = (ws.prompts || []).find(x => x.id === prFillPromptId);
+        if (!p) return;
+        let text = p.body;
+        document.querySelectorAll('#pr-fill-inputs input[data-var]').forEach(inp => {
+          const vName = inp.getAttribute('data-var');
+          const val = inp.value;
+          if (!val) return;
+          const escRe = vName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+          text = text.replace(new RegExp(`\\{\\{\\s*${escRe}\\s*\\}\\}`, 'g'), val);
+        });
+        document.getElementById('pr-fill-preview').value = text;
+      };
+
+      window.prCopyFilled = function () {
+        const p = (ws.prompts || []).find(x => x.id === prFillPromptId);
+        const text = document.getElementById('pr-fill-preview').value;
+        navigator.clipboard.writeText(text).then(() => {
+          if (p) prRecordUse(p);
+          showToast('Filled prompt copied!');
+        }).catch(() => showToast('Could not copy automatically.'));
+      };
+
+      window.prSelectTag = function (tag) {
+        prActiveTag = prActiveTag === tag ? '' : tag;
+        prRender();
+      };
+
+      window.prExportJson = function () {
+        const payload = JSON.stringify({ exportedAt: new Date().toISOString(), prompts: ws.prompts || [] }, null, 2);
+        const a = document.createElement('a');
+        a.href = URL.createObjectURL(new Blob([payload], { type: 'application/json' }));
+        a.download = `task-studio-prompts-${todayStr()}.json`;
+        a.click();
+        showToast('Exported prompt library JSON');
+      };
+
+      window.prImportJson = function (input) {
+        const file = input.files?.[0];
+        if (!file) return;
+        const reader = new FileReader();
+        reader.onload = () => {
+          try {
+            const parsed = JSON.parse(String(reader.result || '{}'));
+            const list = Array.isArray(parsed) ? parsed : (Array.isArray(parsed.prompts) ? parsed.prompts : []);
+            if (!list.length) { showToast('No prompts found in JSON file.'); return; }
+            if (!Array.isArray(ws.prompts)) ws.prompts = [];
+            const now = Date.now();
+            let added = 0;
+            for (const item of list) {
+              if (!item || !item.title || !item.body) continue;
+              ws.prompts.unshift({
+                id: uid('pr'),
+                title: String(item.title),
+                category: String(item.category || 'General'),
+                model: String(item.model || 'Any'),
+                tags: Array.isArray(item.tags) ? item.tags.map(s => String(s).toLowerCase()).filter(Boolean) : [],
+                body: String(item.body),
+                notes: String(item.notes || ''),
+                pinned: !!item.pinned,
+                usedCount: Number(item.usedCount || 0),
+                createdAt: now,
+                updatedAt: now
+              });
+              added++;
+            }
+            updateNavCounts();
+            prRender();
+            saveWs();
+            showToast(`Imported ${added} prompt${added !== 1 ? 's' : ''}`);
+          } catch (_) {
+            showToast('Invalid JSON file.');
+          }
+          input.value = '';
+        };
+        reader.readAsText(file);
+      };
+
+      window.mmSaveAiPromptToLibrary = function () {
+        const text = (document.getElementById('mm-ai-output')?.value || '').trim();
+        if (!text) { showToast('Generate a prompt first.'); return; }
+        const scope = document.getElementById('mm-ai-scope')?.value === 'branch' ? 'Branch' : 'Map';
+        const mode = document.getElementById('mm-ai-mode')?.value || 'research';
+        const rootTitle = ws.map?.nodes?.[ws.map?.rootId]?.title || 'Mind Map';
+        if (!Array.isArray(ws.prompts)) ws.prompts = [];
+        const now = Date.now();
+        ws.prompts.unshift({
+          id: uid('pr'),
+          title: `${rootTitle} (${scope} · ${mode})`,
+          category: 'Research',
+          model: 'Gemini',
+          tags: ['mindmap', mode],
+          body: text,
+          notes: 'Saved from Mind Map AI Prompt Builder.',
+          pinned: false,
+          usedCount: 0,
+          createdAt: now,
+          updatedAt: now
+        });
+        updateNavCounts();
+        saveWs();
+        showToast('Saved to Prompt Library!');
+      };
+
+      window.prRender = function () {
+        const grid = document.getElementById('pr-grid');
+        if (!grid) return;
+        if (!Array.isArray(ws.prompts)) ws.prompts = [];
+
+        // Refresh Category dropdown dynamically
+        const catSel = document.getElementById('pr-flt-cat');
+        if (catSel) {
+          const prevCat = catSel.value;
+          const cats = Array.from(new Set(ws.prompts.map(p => p.category || 'General'))).sort((a, b) => a.localeCompare(b));
+          catSel.innerHTML = `<option value="">All Categories</option>` + cats.map(c => `<option value="${esc(c)}">${esc(c)}</option>`).join('');
+          if (cats.includes(prevCat)) catSel.value = prevCat;
+        }
+
+        // Dynamic Tag chip bar
+        const tagBar = document.getElementById('pr-tag-bar');
+        if (tagBar) {
+          const tagCounts = new Map();
+          for (const p of ws.prompts) {
+            for (const tg of (p.tags || [])) {
+              tagCounts.set(tg, (tagCounts.get(tg) || 0) + 1);
+            }
+          }
+          const tags = Array.from(tagCounts.entries()).sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0])).slice(0, 20);
+          tagBar.innerHTML = tags.length
+            ? `<span style="font-size:0.72rem; color:var(--muted); font-weight:600;">Tags:</span>` +
+              tags.map(([tg, cnt]) => `<button type="button" class="pr-tag-chip${prActiveTag === tg ? ' is-active' : ''}" onclick="prSelectTag('${esc(tg)}')">#${esc(tg)} (${cnt})</button>`).join('') +
+              (prActiveTag ? `<button type="button" class="btn btn-xs" onclick="prSelectTag('')">Clear</button>` : '')
+            : '';
+        }
+
+        const q = (document.getElementById('pr-search')?.value || '').trim().toLowerCase();
+        const catF = document.getElementById('pr-flt-cat')?.value || '';
+        const modelF = document.getElementById('pr-flt-model')?.value || '';
+        const sortBy = document.getElementById('pr-sort')?.value || 'recent';
+        const pinnedOnly = !!document.getElementById('pr-flt-pinned')?.checked;
+
+        let list = ws.prompts.filter(p => {
+          if (pinnedOnly && !p.pinned) return false;
+          if (catF && (p.category || 'General') !== catF) return false;
+          if (modelF && (p.model || 'Any') !== modelF) return false;
+          if (prActiveTag && !(p.tags || []).includes(prActiveTag)) return false;
+          if (q) {
+            const hay = `${p.title || ''} ${p.body || ''} ${p.category || ''} ${p.model || ''} ${p.notes || ''} ${(p.tags || []).join(' ')}`.toLowerCase();
+            if (!hay.includes(q)) return false;
+          }
+          return true;
+        });
+
+        list.sort((a, b) => {
+          if (sortBy === 'used') return (b.usedCount || 0) - (a.usedCount || 0) || (b.updatedAt || 0) - (a.updatedAt || 0);
+          if (sortBy === 'title') return String(a.title || '').localeCompare(String(b.title || ''));
+          if (!!a.pinned !== !!b.pinned) return a.pinned ? -1 : 1;
+          return (b.updatedAt || b.createdAt || 0) - (a.updatedAt || a.createdAt || 0);
+        });
+
+        if (!list.length) {
+          grid.innerHTML = ws.prompts.length
+            ? `<div class="empty-box" style="grid-column:1/-1;">No prompts match your filters.</div>`
+            : `<div class="empty-box" style="grid-column:1/-1;">Your Prompt Library is empty. Click <strong>+ New Prompt</strong> or <strong>Load Starters</strong> to get going.</div>`;
+          return;
+        }
+
+        grid.innerHTML = list.map(p => {
+          const vars = prExtractVars(p.body);
+          return `
+            <div class="pr-card${p.pinned ? ' is-pinned' : ''}">
+              <div class="pr-card-head">
+                <div class="pr-card-title">${esc(p.title)}</div>
+                <button type="button" class="pr-pin-btn${p.pinned ? ' is-pinned' : ''}" onclick="prTogglePin('${p.id}')" title="${p.pinned ? 'Unpin' : 'Pin to top'}">${p.pinned ? '★' : '☆'}</button>
+              </div>
+              <div class="pr-meta">
+                <span class="pill pill-blue">${esc(p.category || 'General')}</span>
+                <span class="pill">${esc(p.model || 'Any')}</span>
+                ${vars.length ? `<span class="pill pill-amber">${vars.length} var${vars.length > 1 ? 's' : ''}</span>` : ''}
+              </div>
+              <pre class="pr-preview">${esc(p.body)}</pre>
+              ${p.notes ? `<div class="pr-notes">${esc(p.notes)}</div>` : ''}
+              ${(p.tags && p.tags.length) ? `<div class="pr-tags">${p.tags.map(tg => `<span class="pr-tag" onclick="prSelectTag('${esc(tg)}')">#${esc(tg)}</span>`).join('')}</div>` : ''}
+              <div class="pr-card-foot">
+                <span class="pr-used">Used ${p.usedCount || 0}×</span>
+                <div style="display:flex; flex-wrap:wrap; gap:4px;">
+                  <button type="button" class="btn btn-xs btn-primary" onclick="prCopyPrompt('${p.id}')">${vars.length ? 'Fill & Copy' : 'Copy'}</button>
+                  <button type="button" class="btn btn-xs" onclick="prOpenModal('${p.id}')">Edit</button>
+                  <button type="button" class="btn btn-xs" onclick="prDuplicate('${p.id}')">Dup</button>
+                  <button type="button" class="btn btn-xs btn-danger" onclick="prDelete('${p.id}')">Del</button>
+                </div>
+              </div>
+            </div>`;
+        }).join('');
+      };
+
+      // ===================================================================
+      // Stock Inflection & Catalyst Tracker (dedicated catalysts.db)
+      // ===================================================================
+      let catData = [];
+
+      window.catLoad = async function () {
+        try {
+          const res = await fetch('/api/catalysts', { cache: 'no-store' });
+          if (!res.ok) return;
+          const out = await res.json();
+          catData = Array.isArray(out.companies) ? out.companies : [];
+          updateNavCounts();
+          catRender();
+        } catch (_) {}
+      };
+
+      window.catOpenCompanyModal = function (id) {
+        const c = id ? catData.find(x => x.id === id) : null;
+        document.getElementById('cat-co-modal-title').textContent = c ? `Edit ${c.name}` : 'Add Company';
+        document.getElementById('cat-co-id').value = c ? String(c.id) : '';
+        document.getElementById('cat-co-name').value = c ? c.name : '';
+        document.getElementById('cat-co-ticker').value = c ? (c.ticker || '') : '';
+        document.getElementById('cat-co-sector').value = c ? (c.sector || '') : '';
+        document.getElementById('cat-co-score').value = c ? String(c.score || 0) : '80';
+        document.getElementById('cat-co-conv').value = c ? (c.conviction || 'High') : 'High';
+        document.getElementById('cat-co-status').value = c ? (c.status || 'On Track') : 'On Track';
+        document.getElementById('cat-co-dated').value = c ? (c.dated_catalysts || '') : '';
+        document.getElementById('cat-co-cap').value = c ? (c.capacity_drivers || '') : '';
+        document.getElementById('cat-company-modal').showModal();
+      };
+
+      window.catSaveCompany = async function (e) {
+        e.preventDefault();
+        const id = document.getElementById('cat-co-id').value;
+        const payload = {
+          name: document.getElementById('cat-co-name').value.trim(),
+          ticker: document.getElementById('cat-co-ticker').value.trim(),
+          sector: document.getElementById('cat-co-sector').value.trim(),
+          score: Number(document.getElementById('cat-co-score').value || 0),
+          conviction: document.getElementById('cat-co-conv').value,
+          status: document.getElementById('cat-co-status').value,
+          dated_catalysts: document.getElementById('cat-co-dated').value.trim(),
+          capacity_drivers: document.getElementById('cat-co-cap').value.trim(),
+        };
+        const url = id ? `/api/catalysts/companies/${id}` : '/api/catalysts/companies';
+        const res = await fetch(url, {
+          method: id ? 'PUT' : 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload),
+        });
+        if (!res.ok) { showToast('Could not save company'); return; }
+        document.getElementById('cat-company-modal').close();
+        await catLoad();
+        showToast(id ? 'Company updated' : 'Company added to catalysts.db');
+      };
+
+      window.catDeleteCompany = async function (id) {
+        const c = catData.find(x => x.id === id);
+        if (!c || !confirm(`Delete "${c.name}" and all its checkpoints & updates?`)) return;
+        const res = await fetch(`/api/catalysts/companies/${id}`, { method: 'DELETE' });
+        if (res.ok) { await catLoad(); showToast('Company removed'); }
+      };
+
+      window.catOpenItemModal = function (companyId) {
+        document.getElementById('cat-it-co-id').value = String(companyId);
+        document.getElementById('cat-it-qtr').value = 'Q3 FY27';
+        document.getElementById('cat-it-title').value = '';
+        document.getElementById('cat-it-target').value = '';
+        document.getElementById('cat-it-due').value = '';
+        document.getElementById('cat-item-modal').showModal();
+      };
+
+      window.catSaveItem = async function (e) {
+        e.preventDefault();
+        const payload = {
+          company_id: Number(document.getElementById('cat-it-co-id').value),
+          target_quarter: document.getElementById('cat-it-qtr').value.trim(),
+          category: document.getElementById('cat-it-cat').value,
+          title: document.getElementById('cat-it-title').value.trim(),
+          target_metric: document.getElementById('cat-it-target').value.trim(),
+          due_date: document.getElementById('cat-it-due').value,
+          status: 'Pending',
+        };
+        const res = await fetch('/api/catalysts/items', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload),
+        });
+        if (!res.ok) { showToast('Could not add checkpoint'); return; }
+        document.getElementById('cat-item-modal').close();
+        await catLoad();
+        showToast('Checkpoint added');
+      };
+
+      window.catUpdateItem = async function (itemId, patch) {
+        const res = await fetch(`/api/catalysts/items/${itemId}`, {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(patch),
+        });
+        if (res.ok) { await catLoad(); }
+      };
+
+      window.catDeleteItem = async function (itemId) {
+        if (!confirm('Delete this checkpoint?')) return;
+        const res = await fetch(`/api/catalysts/items/${itemId}`, { method: 'DELETE' });
+        if (res.ok) { await catLoad(); }
+      };
+
+      window.catOpenUpdateModal = function (companyId) {
+        document.getElementById('cat-up-co-id').value = String(companyId);
+        document.getElementById('cat-up-qtr').value = 'Q3 FY27';
+        document.getElementById('cat-up-date').value = todayStr();
+        document.getElementById('cat-up-verdict').value = 'On Track';
+        document.getElementById('cat-up-summary').value = '';
+        document.getElementById('cat-update-modal').showModal();
+      };
+
+      window.catSaveUpdate = async function (e) {
+        e.preventDefault();
+        const payload = {
+          company_id: Number(document.getElementById('cat-up-co-id').value),
+          quarter: document.getElementById('cat-up-qtr').value.trim(),
+          entry_date: document.getElementById('cat-up-date').value || todayStr(),
+          verdict: document.getElementById('cat-up-verdict').value,
+          summary: document.getElementById('cat-up-summary').value.trim(),
+        };
+        const res = await fetch('/api/catalysts/updates', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload),
+        });
+        if (!res.ok) { showToast('Could not save update'); return; }
+        document.getElementById('cat-update-modal').close();
+        await catLoad();
+        showToast('Quarterly update logged');
+      };
+
+      window.catDeleteUpdate = async function (updateId) {
+        if (!confirm('Delete this update entry?')) return;
+        const res = await fetch(`/api/catalysts/updates/${updateId}`, { method: 'DELETE' });
+        if (res.ok) { await catLoad(); }
+      };
+
+      window.catPushToPlanner = function (companyName, quarter, title, dueDate) {
+        const taskTitle = `[${companyName} · ${quarter}] ${title}`;
+        ws.planner.todos.unshift({
+          id: uid('td'),
+          title: taskTitle,
+          priority: 'high',
+          category: 'deep-work',
+          slotsCount: 2,
+          done: false,
+          scheduledDate: dueDate || null,
+          scheduledStartSlot: dueDate ? 18 : null,
+          dueDate: dueDate || ws.planner.selectedDate,
+          reminder: { enabled: true, leadMinutes: 10, firedKey: null },
+          createdAt: Date.now(),
+        });
+        updateNavCounts();
+        saveWs();
+        showToast(`Sent to Time Planner: ${companyName}`);
+      };
+
+      // Lightweight XSS-safe Markdown renderer (headings, lists, tables, bold, italic, code, quotes)
+      function catInlineMd(s) {
+        let out = esc(s);
+        out = out.replace(/`([^`]+)`/g, '<code>$1</code>');
+        out = out.replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>');
+        out = out.replace(/\*([^*\n]+)\*/g, '<em>$1</em>');
+        return out;
+      }
+
+      function catRenderMarkdown(md) {
+        const raw = String(md || '').replace(/\r\n/g, '\n').trim();
+        if (!raw) return '<p style="color:var(--muted); margin:0;">No notes yet. Click a template button above to get started.</p>';
+        const lines = raw.split('\n');
+        const out = [];
+        let i = 0;
+
+        const isTableSep = l => /^\s*\|?\s*:?-{2,}:?\s*(\|\s*:?-{2,}:?\s*)+\|?\s*$/.test(l);
+        const splitRow = l => l.trim().replace(/^\|/, '').replace(/\|$/, '').split('|').map(c => c.trim());
+
+        while (i < lines.length) {
+          const line = lines[i];
+          const trimmed = line.trim();
+
+          if (!trimmed) { i++; continue; }
+
+          if (/^---+$/.test(trimmed)) {
+            out.push('<hr />');
+            i++; continue;
+          }
+
+          const hMatch = trimmed.match(/^(#{1,3})\s+(.+)$/);
+          if (hMatch) {
+            const lvl = hMatch[1].length;
+            out.push(`<h${lvl}>${catInlineMd(hMatch[2])}</h${lvl}>`);
+            i++; continue;
+          }
+
+          if (trimmed.includes('|') && i + 1 < lines.length && isTableSep(lines[i + 1])) {
+            const headers = splitRow(trimmed);
+            i += 2;
+            const rows = [];
+            while (i < lines.length && lines[i].trim() && lines[i].includes('|')) {
+              rows.push(splitRow(lines[i]));
+              i++;
+            }
+            const thead = `<thead><tr>${headers.map(h => `<th>${catInlineMd(h)}</th>`).join('')}</tr></thead>`;
+            const tbody = `<tbody>${rows.map(r => `<tr>${headers.map((_, idx) => `<td>${catInlineMd(r[idx] || '')}</td>`).join('')}</tr>`).join('')}</tbody>`;
+            out.push(`<div class="cat-md-table-wrap"><table>${thead}${tbody}</table></div>`);
+            continue;
+          }
+
+          if (/^>\s?/.test(trimmed)) {
+            const qlines = [];
+            while (i < lines.length && /^>\s?/.test(lines[i].trim())) {
+              qlines.push(catInlineMd(lines[i].trim().replace(/^>\s?/, '')));
+              i++;
+            }
+            out.push(`<blockquote>${qlines.join('<br />')}</blockquote>`);
+            continue;
+          }
+
+          if (/^\d+\.\s+/.test(trimmed)) {
+            const items = [];
+            while (i < lines.length && /^\d+\.\s+/.test(lines[i].trim())) {
+              items.push(`<li>${catInlineMd(lines[i].trim().replace(/^\d+\.\s+/, ''))}</li>`);
+              i++;
+            }
+            out.push(`<ol>${items.join('')}</ol>`);
+            continue;
+          }
+
+          if (/^[-*•]\s+/.test(trimmed)) {
+            const items = [];
+            while (i < lines.length && /^[-*•]\s+/.test(lines[i].trim())) {
+              items.push(`<li>${catInlineMd(lines[i].trim().replace(/^[-*•]\s+/, ''))}</li>`);
+              i++;
+            }
+            out.push(`<ul>${items.join('')}</ul>`);
+            continue;
+          }
+
+          const plines = [];
+          while (i < lines.length) {
+            const t = lines[i].trim();
+            if (!t || /^#{1,3}\s+/.test(t) || /^---+$/.test(t) || /^>\s?/.test(t) || /^\d+\.\s+/.test(t) || /^[-*•]\s+/.test(t)) break;
+            if (t.includes('|') && i + 1 < lines.length && isTableSep(lines[i + 1])) break;
+            plines.push(catInlineMd(t));
+            i++;
+          }
+          if (plines.length) out.push(`<p>${plines.join('<br />')}</p>`);
+        }
+        return out.join('\n');
+      }
+
+      let catNotesMode = 'split';
+      window.catSetNotesMode = function (mode) {
+        catNotesMode = mode;
+        const modal = document.getElementById('cat-notes-modal');
+        if (modal) modal.classList.toggle('is-preview-fullscreen', mode === 'preview');
+        const grid = document.getElementById('cat-notes-grid');
+        if (grid) {
+          grid.classList.remove('mode-edit', 'mode-preview');
+          if (mode === 'edit') grid.classList.add('mode-edit');
+          if (mode === 'preview') grid.classList.add('mode-preview');
+        }
+        ['edit', 'split', 'preview'].forEach(m => {
+          const btn = document.getElementById(`cat-nm-${m}`);
+          if (btn) btn.classList.toggle('btn-primary', m === mode);
+        });
+        if (mode !== 'edit') catUpdateNotesPreview();
+      };
+
+      window.catUpdateNotesPreview = function () {
+        const ta = document.getElementById('cat-notes-input');
+        const pv = document.getElementById('cat-notes-preview');
+        if (ta && pv) pv.innerHTML = catRenderMarkdown(ta.value);
+      };
+
+      window.catOpenNotesModal = function (id, mode) {
+        const c = catData.find(x => x.id === id);
+        if (!c) return;
+        document.getElementById('cat-notes-co-id').value = String(c.id);
+        document.getElementById('cat-notes-modal-title').textContent = `${c.name}${c.ticker ? ' (' + c.ticker + ')' : ''} — Research Notes`;
+        const updBadge = document.getElementById('cat-notes-updated-badge');
+        if (updBadge) {
+          if (c.notes_updated_at) {
+            updBadge.textContent = `Updated: ${catFormatNotesDate(c.notes_updated_at)}`;
+            updBadge.style.display = 'inline-flex';
+          } else {
+            updBadge.style.display = 'none';
+          }
+        }
+        document.getElementById('cat-notes-input').value = c.company_notes || '';
+        catSetNotesMode(mode || (c.company_notes ? 'split' : 'split'));
+        catUpdateNotesPreview();
+        document.getElementById('cat-notes-modal').showModal();
+      };
+
+      window.catInsertNotesTemplate = function (kind) {
+        const ta = document.getElementById('cat-notes-input');
+        if (!ta) return;
+        const templates = {
+          facts: `## 10 Must-Know Facts\n1. **Core Moat:** \n2. **Revenue Mix:** \n3. **Growth Engine:** \n4. **Margin Driver:** \n5. **Capex Plan:** \n6. **Balance Sheet:** \n7. **Key Customers / Concentration:** \n8. **Regulatory / Approvals:** \n9. **Management Guidance:** \n10. **Biggest Risk to Watch:** `,
+          table: `## Summary Table\n| Metric | Current | Target | Timeline | Status |\n| --- | --- | --- | --- | --- |\n| Revenue | ₹ Cr | ₹ Cr | FY27 | Watching |\n| EBITDA Margin | % | % | FY27 | On Track |\n| Capex | ₹ Cr | ₹ Cr | FY27–28 | Active |`,
+          metrics: `## Quarterly Progression\n| Quarter | Revenue (₹ Cr) | YoY % | EBITDA % | PAT (₹ Cr) | Key Takeaway |\n| --- | --- | --- | --- | --- | --- |\n| Q1 FY27 |  |  |  |  |  |\n| Q2 FY27 |  |  |  |  |  |\n| Q3 FY27 |  |  |  |  |  |\n| Q4 FY27 |  |  |  |  |  |`,
+          thesis: `## Bull vs. Bear Case\n- **Bull Trigger:** \n- **Bear Risk:** \n- **Exit / Trim Signal:** \n\n> **Key Quote / Guidance:** `,
+          checklist: `## Next-Quarter Checklist (What to Watch First)\n1. **Q3 FY27:** \n2. **Q3 FY27:** \n3. **Q3 FY27:** `
+        };
+        const snippet = templates[kind] || '';
+        if (!snippet) return;
+        const cur = ta.value;
+        ta.value = cur.trim() ? `${cur.trimEnd()}\n\n${snippet}\n` : `${snippet}\n`;
+        if (catNotesMode === 'preview') catSetNotesMode('split');
+        catUpdateNotesPreview();
+        ta.focus();
+      };
+
+      window.catCopyNotesMd = function () {
+        const ta = document.getElementById('cat-notes-input');
+        if (!ta) return;
+        navigator.clipboard?.writeText(ta.value).then(() => showToast('Markdown notes copied')).catch(() => showToast('Could not copy notes'));
+      };
+
+      function catFormatNotesDate(iso) {
+        if (!iso) return '';
+        const d = new Date(iso);
+        if (Number.isNaN(d.getTime())) return String(iso);
+        return d.toLocaleString(undefined, { day: '2-digit', month: 'short', year: 'numeric', hour: '2-digit', minute: '2-digit' });
+      }
+
+      window.catSyncChecklistFromNotes = async function (explicitCid) {
+        const cid = explicitCid || document.getElementById('cat-notes-co-id')?.value;
+        if (!cid) return;
+        // If called from inside the open modal, save latest text first so unsaved checklist items are synced too
+        if (!explicitCid) {
+          const notes = document.getElementById('cat-notes-input').value;
+          const res = await fetch(`/api/catalysts/companies/${cid}/notes`, {
+            method: 'PUT',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ company_notes: notes, sync_checklist: true }),
+          });
+          if (!res.ok) { showToast('Failed to sync checklist'); return; }
+          const out = await res.json();
+          if (typeof out.company_notes === 'string') document.getElementById('cat-notes-input').value = out.company_notes;
+          catUpdateNotesPreview();
+          const updBadge = document.getElementById('cat-notes-updated-badge');
+          if (updBadge && out.notes_updated_at) {
+            updBadge.textContent = `Updated: ${catFormatNotesDate(out.notes_updated_at)}`;
+            updBadge.style.display = 'inline-flex';
+          }
+          await catLoad();
+          showToast(out.created_checkpoints > 0
+            ? `Created ${out.created_checkpoints} checkpoint(s) from Next-Quarter Checklist!`
+            : 'No new checklist items found (duplicates skipped).');
+          return;
+        }
+        const res = await fetch(`/api/catalysts/companies/${cid}/sync-checklist`, { method: 'POST' });
+        if (!res.ok) { showToast('Failed to sync checklist'); return; }
+        const out = await res.json();
+        await catLoad();
+        showToast(out.created_checkpoints > 0
+          ? `Created ${out.created_checkpoints} checkpoint(s) from Next-Quarter Checklist!`
+          : 'No new checklist items found (duplicates skipped).');
+      };
+
+      window.catSaveNotes = async function () {
+        const cid = document.getElementById('cat-notes-co-id').value;
+        if (!cid) return;
+        const notes = document.getElementById('cat-notes-input').value;
+        const res = await fetch(`/api/catalysts/companies/${cid}/notes`, {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ company_notes: notes, sync_checklist: true }),
+        });
+        if (!res.ok) {
+          showToast('Failed to save notes');
+          return;
+        }
+        const out = await res.json();
+        document.getElementById('cat-notes-modal').close();
+        await catLoad();
+        if (out.created_checkpoints > 0) {
+          showToast(`Notes saved (dated) · Created ${out.created_checkpoints} checkpoint(s)!`);
+        } else {
+          showToast('Company notes saved & dated in catalysts.db');
+        }
+      };
+
+      function catGetFilteredList() {
+        const q = (document.getElementById('cat-search')?.value || '').trim().toLowerCase();
+        const qtrF = document.getElementById('cat-flt-qtr')?.value || '';
+        const stF = document.getElementById('cat-flt-status')?.value || '';
+        const sortBy = document.getElementById('cat-sort')?.value || 'score';
+
+        const list = catData.filter(c => {
+          if (stF && c.status !== stF) return false;
+          if (qtrF && !(c.items || []).some(i => i.target_quarter === qtrF)) return false;
+          if (q) {
+            const hay = `${c.name} ${c.ticker} ${c.sector} ${c.dated_catalysts} ${c.capacity_drivers} ${c.company_notes || ''} ${(c.items || []).map(i => i.title + ' ' + i.target_quarter).join(' ')}`.toLowerCase();
+            if (!hay.includes(q)) return false;
+          }
+          return true;
+        });
+
+        list.sort((a, b) => sortBy === 'name'
+          ? String(a.name).localeCompare(String(b.name))
+          : (b.score || 0) - (a.score || 0) || String(a.name).localeCompare(String(b.name)));
+        return { list, qtrF };
+      }
+
+      function catShortNodeLabel(text, maxLen = 78) {
+        const s = String(text || '').replace(/\s+/g, ' ').trim();
+        if (s.length <= maxLen) return s;
+        return s.slice(0, maxLen - 1).trimEnd() + '…';
+      }
+
+      function catSplitPoints(text) {
+        const raw = String(text || '').trim();
+        if (!raw) return [];
+        const parts = raw
+          .split(/(?:\r?\n)+|;\s+|(?<=[.!?])\s+(?=[A-Z0-9₹])/)
+          .map(p => p.replace(/^[-•*]\s*/, '').trim())
+          .filter(Boolean);
+        return parts.length ? parts : [raw];
+      }
+
+      window.catDrawMindMap = function (companyId) {
+        const filtered = catGetFilteredList();
+        const qtrF = companyId ? '' : filtered.qtrF;
+        const targets = companyId
+          ? catData.filter(c => c.id === companyId)
+          : filtered.list;
+
+        if (!targets.length) {
+          showToast('No companies to map — clear filters or add a company first.');
+          return;
+        }
+
+        const nodes = {};
+        const addNode = (parentId, title, opts = {}) => {
+          const id = uid('n');
+          nodes[id] = {
+            id,
+            parentId,
+            title: title || 'Untitled',
+            kind: opts.kind || 'idea',
+            done: Boolean(opts.done),
+            finalized: Boolean(opts.finalized),
+            priority: opts.priority || 'none',
+            notes: opts.notes || '',
+            collapsed: Boolean(opts.collapsed),
+            children: [],
+          };
+          if (parentId && nodes[parentId]) nodes[parentId].children.push(id);
+          return id;
+        };
+
+        const addCompanyBranches = (parentId, c, expandText) => {
+          if (c.dated_catalysts && c.dated_catalysts.trim()) {
+            const dcId = addNode(parentId, 'Dated Catalysts & Pipeline', {
+              notes: c.dated_catalysts.trim(),
+              collapsed: !expandText,
+            });
+            catSplitPoints(c.dated_catalysts).slice(0, 6).forEach(pt => {
+              addNode(dcId, catShortNodeLabel(pt, 82), { notes: pt });
+            });
+          }
+
+          if (c.capacity_drivers && c.capacity_drivers.trim()) {
+            const capId = addNode(parentId, 'Capacity & Margin Drivers', {
+              notes: c.capacity_drivers.trim(),
+              collapsed: !expandText,
+            });
+            catSplitPoints(c.capacity_drivers).slice(0, 6).forEach(pt => {
+              addNode(capId, catShortNodeLabel(pt, 82), { notes: pt });
+            });
+          }
+
+          const items = (c.items || []).filter(i => !qtrF || i.target_quarter === qtrF);
+          if (items.length) {
+            const doneN = items.filter(i => i.status === 'Verified').length;
+            const cpId = addNode(parentId, `Checkpoints (${doneN}/${items.length})`, {
+              collapsed: false,
+            });
+            items.forEach(it => {
+              const qTag = it.target_quarter ? `[${it.target_quarter}] ` : '';
+              const stTag = it.status && it.status !== 'Pending' ? ` · ${it.status}` : '';
+              const meta = [
+                it.category ? `Category: ${it.category}` : '',
+                it.target_metric ? `Target: ${it.target_metric}` : '',
+                it.actual_value ? `Actual: ${it.actual_value}` : '',
+                it.due_date ? `Due: ${it.due_date}` : '',
+                `Status: ${it.status || 'Pending'}`,
+              ].filter(Boolean).join('\n');
+              addNode(cpId, `${qTag}${catShortNodeLabel(it.title, 76)}${stTag}`, {
+                kind: 'todo',
+                done: it.status === 'Verified',
+                priority: (it.status === 'Delayed' || it.status === 'Missed') ? 'high' : 'normal',
+                notes: meta,
+              });
+            });
+          }
+
+          const updates = c.updates || [];
+          if (updates.length) {
+            const upId = addNode(parentId, `Quarterly Updates (${updates.length})`, {
+              collapsed: !expandText,
+            });
+            updates.slice(0, 6).forEach(u => {
+              const prefix = [u.quarter, u.verdict].filter(Boolean).join(' · ');
+              addNode(upId, `${prefix ? '[' + prefix + '] ' : ''}${catShortNodeLabel(u.summary, 76)}`, {
+                notes: `${u.entry_date || ''}\n${u.summary || ''}`.trim(),
+              });
+            });
+          }
+        };
+
+        let rootId;
+        let layoutMode = 'balanced';
+        if (targets.length === 1) {
+          const c = targets[0];
+          const label = c.ticker ? `${c.name} (${c.ticker} · ${c.score || 0}/100)` : `${c.name} (${c.score || 0}/100)`;
+          rootId = addNode(null, label, {
+            notes: [c.sector ? `Sector: ${c.sector}` : '', `Status: ${c.status || 'On Track'}`, `Conviction: ${c.conviction || 'High'}`].filter(Boolean).join('\n'),
+          });
+          addCompanyBranches(rootId, c, true);
+        } else {
+          const titlePrefix = qtrF ? `${qtrF} Inflections` : 'Stock Inflections';
+          rootId = addNode(null, `${titlePrefix} (${targets.length})`, {
+            notes: `Generated from Catalysts tracker (${new Date().toLocaleDateString()})`,
+          });
+          targets.forEach(c => {
+            const subMeta = [c.ticker, `${c.score || 0}/100`].filter(Boolean).join(' · ');
+            const cId = addNode(rootId, `${c.name} (${subMeta})`, {
+              priority: (c.score || 0) >= 88 ? 'high' : ((c.score || 0) >= 80 ? 'normal' : 'low'),
+              notes: [c.sector ? `Sector: ${c.sector}` : '', `Status: ${c.status || 'On Track'}`, `Conviction: ${c.conviction || 'High'}`].filter(Boolean).join('\n'),
+              collapsed: false,
+            });
+            addCompanyBranches(cId, c, false);
+          });
+          layoutMode = 'tree';
+        }
+
+        mmPushUndo();
+        ws.map = { rootId, layoutMode, nodes };
+        mmSelId = rootId;
+        mmEditId = null;
+        switchView('mindmap');
+        setTimeout(() => mmFitView(), 60);
+        showToast(`Mind map drawn for ${targets.length === 1 ? targets[0].name : targets.length + ' companies'}! (Ctrl+Z to restore previous)`);
+      };
+
+      window.catRender = function () {
+        const box = document.getElementById('cat-list');
+        if (!box) return;
+        const allItems = catData.flatMap(c => c.items || []);
+        document.getElementById('cat-kpi-total').textContent = String(catData.length);
+        document.getElementById('cat-kpi-pending').textContent = String(allItems.filter(i => i.status === 'Pending').length);
+        document.getElementById('cat-kpi-verified').textContent = String(allItems.filter(i => i.status === 'Verified').length);
+        document.getElementById('cat-kpi-delayed').textContent = String(allItems.filter(i => i.status === 'Delayed').length);
+        document.getElementById('cat-kpi-missed').textContent = String(allItems.filter(i => i.status === 'Missed').length);
+
+        const qSel = document.getElementById('cat-flt-qtr');
+        if (qSel) {
+          const prevQ = qSel.value;
+          const qtrs = Array.from(new Set(allItems.map(i => i.target_quarter).filter(Boolean))).sort();
+          qSel.innerHTML = `<option value="">All Quarters</option>` + qtrs.map(q => `<option value="${esc(q)}">${esc(q)}</option>`).join('');
+          if (qtrs.includes(prevQ)) qSel.value = prevQ;
+        }
+
+        const { list, qtrF } = catGetFilteredList();
+
+        if (!list.length) {
+          box.innerHTML = `<div class="empty-box">No companies match your filters.</div>`;
+          return;
+        }
+
+        const stSlug = s => String(s || '').toLowerCase().replace(/\s+/g, '-');
+        const verdClass = v => v === 'Bullish' || v === 'On Track' ? 'pill-green' : (v === 'Red Flag' ? 'pill-red' : 'pill-amber');
+
+        box.innerHTML = list.map(c => {
+          const items = (c.items || []).filter(i => !qtrF || i.target_quarter === qtrF);
+          const doneN = (c.items || []).filter(i => i.status === 'Verified').length;
+          const totN = (c.items || []).length;
+          const pct = totN ? Math.round((doneN / totN) * 100) : 0;
+          return `
+            <div class="cat-card st-${stSlug(c.status)}">
+              <div class="cat-card-head">
+                <div style="display:flex; gap:10px; align-items:center; flex-wrap:wrap;">
+                  <span class="cat-score-badge">${c.score}/100</span>
+                  <div>
+                    <div style="display:flex; gap:6px; align-items:center; flex-wrap:wrap;">
+                      <strong style="font-size:1.02rem;">${esc(c.name)}</strong>
+                      ${c.ticker ? `<span class="pill" style="font-family:var(--font-mono);">${esc(c.ticker)}</span>` : ''}
+                      ${c.sector ? `<span class="pill">${esc(c.sector)}</span>` : ''}
+                      <span class="pill ${c.status === 'On Track' || c.status === 'Played Out' ? 'pill-green' : (c.status === 'Thesis Broken' ? 'pill-red' : 'pill-amber')}">${esc(c.status)}</span>
+                    </div>
+                    <div style="font-size:0.74rem; color:var(--muted); margin-top:2px;">Checkpoints verified: ${doneN}/${totN} (${pct}%)</div>
+                  </div>
+                </div>
+                <div style="display:flex; flex-wrap:wrap; gap:5px;">
+                  <button type="button" class="btn btn-xs btn-primary" onclick="catOpenUpdateModal(${c.id})">+ Update</button>
+                  <button type="button" class="btn btn-xs" onclick="catOpenItemModal(${c.id})">+ Checkpoint</button>
+                  <button type="button" class="btn btn-xs ${c.company_notes && c.company_notes.trim() ? 'btn-has-notes' : ''}" title="Open formatted research notes & tables" onclick="catOpenNotesModal(${c.id})">Notes${c.company_notes && c.company_notes.trim() ? ' ●' : ''}</button>
+                  <button type="button" class="btn btn-xs" title="Draw a focused Mind Map for this company" onclick="catDrawMindMap(${c.id})">Map</button>
+                  <button type="button" class="btn btn-xs" onclick="catOpenCompanyModal(${c.id})">Edit</button>
+                  <button type="button" class="btn btn-xs btn-danger" onclick="catDeleteCompany(${c.id})">Del</button>
+                </div>
+              </div>
+
+              <div class="cat-notes-grid">
+                <div class="cat-note-box"><strong>Dated Catalysts &amp; Pipeline</strong>${esc(c.dated_catalysts || '—')}</div>
+                <div class="cat-note-box"><strong>Capacity &amp; Margin Drivers</strong>${esc(c.capacity_drivers || '—')}</div>
+              </div>
+
+              ${(c.company_notes && c.company_notes.trim()) ? `
+                <details class="cat-notes-details">
+                  <summary>
+                    <span style="display:flex; flex-wrap:wrap; gap:8px; align-items:center;">
+                      <span>Research Notes &amp; Tables</span>
+                      ${c.notes_updated_at ? `<span class="pill" style="font-size:0.68rem; font-weight:500;">Updated ${esc(catFormatNotesDate(c.notes_updated_at))}</span>` : ''}
+                    </span>
+                    <span style="display:flex; gap:10px; align-items:center;">
+                      ${/next[\s-]*quarter\s+checklist|what\s+to\s+watch\s+first/i.test(c.company_notes || '') ? `<span style="font-size:0.71rem; color:var(--green); font-weight:600;" onclick="event.preventDefault(); event.stopPropagation(); catSyncChecklistFromNotes(${c.id});">⚡ Sync</span>` : ''}
+                      <span style="font-size:0.71rem; color:var(--accent); font-weight:600;" onclick="event.preventDefault(); event.stopPropagation(); catOpenNotesModal(${c.id}, 'preview');">Full Screen ⤢</span>
+                      <span style="font-size:0.71rem; color:var(--muted); font-weight:600;" onclick="event.preventDefault(); event.stopPropagation(); catOpenNotesModal(${c.id}, 'split');">Edit ↗</span>
+                    </span>
+                  </summary>
+                  <div class="cat-notes-body cat-md">${catRenderMarkdown(c.company_notes)}</div>
+                </details>` : ''}
+
+              <div class="cat-items">
+                ${items.map(it => `
+                  <div class="cat-item-row st-${stSlug(it.status)}">
+                    <span class="pill pill-blue" style="justify-content:center; font-family:var(--font-mono);">${esc(it.target_quarter || 'TBD')}</span>
+                    <div>
+                      <div style="font-weight:600; color:var(--text);">${esc(it.title)}</div>
+                      <div style="font-size:0.71rem; color:var(--muted);">${esc(it.category)}${it.target_metric ? ' · Target: ' + esc(it.target_metric) : ''}</div>
+                    </div>
+                    <select class="select" style="padding:3px 6px; font-size:0.75rem;" onchange="catUpdateItem(${it.id}, { status: this.value })">
+                      ${['Pending', 'Verified', 'Delayed', 'Missed'].map(s => `<option value="${s}"${it.status === s ? ' selected' : ''}>${s}</option>`).join('')}
+                    </select>
+                    <input class="input" style="padding:3px 7px; font-size:0.75rem;" placeholder="Actual value…" value="${esc(it.actual_value || '')}" onchange="catUpdateItem(${it.id}, { actual_value: this.value })" />
+                    <div style="display:flex; gap:4px;">
+                      <button type="button" class="btn btn-xs" title="Send checkpoint to Time Planner" onclick="catPushToPlanner('${esc(c.name).replace(/'/g, "\\'")}', '${esc(it.target_quarter).replace(/'/g, "\\'")}', '${esc(it.title).replace(/'/g, "\\'")}', '${esc(it.due_date || '')}')">→ Plan</button>
+                      <button type="button" class="btn btn-xs btn-danger" onclick="catDeleteItem(${it.id})">×</button>
+                    </div>
+                  </div>
+                `).join('')}
+              </div>
+
+              ${(c.updates && c.updates.length) ? `
+                <div class="cat-updates">
+                  <div style="font-size:0.7rem; font-weight:700; text-transform:uppercase; letter-spacing:0.04em; color:var(--muted);">Quarterly Updates</div>
+                  ${c.updates.map(u => `
+                    <div class="cat-update-row">
+                      <span class="pill ${verdClass(u.verdict)}">${esc(u.verdict)}</span>
+                      <strong style="font-family:var(--font-mono); font-size:0.74rem;">${esc(u.quarter)}</strong>
+                      <span style="font-size:0.72rem; color:var(--muted);">${esc(u.entry_date)}</span>
+                      <span style="flex:1; min-width:180px;">${esc(u.summary)}</span>
+                      <button type="button" class="btn btn-xs btn-danger" onclick="catDeleteUpdate(${u.id})">×</button>
+                    </div>
+                  `).join('')}
+                </div>` : ''}
+            </div>`;
+        }).join('');
+      };
+
+      // ===================================================================
       // Bootstrap
       // ===================================================================
       loadWs();
@@ -7398,9 +9579,10 @@ UNIFIED_APP_PAGE = r"""<!DOCTYPE html>
       ['folders', 'category', 'grid'].forEach(k => document.getElementById(`bm-v-${k}`).classList.toggle('is-active', k === bmView));
       bmLoadInfo();
       bmLoad();
+      catLoad();
       fsLoadFiles();
       const hashView = location.hash.slice(1);
-      switchView(['mindmap', 'diagrams', 'planner', 'batches', 'bookmarks'].includes(hashView) ? hashView : 'mindmap');
+      switchView(['mindmap', 'diagrams', 'planner', 'batches', 'prompts', 'catalysts', 'bookmarks'].includes(hashView) ? hashView : 'mindmap');
       if (ws.activeView === 'mindmap') mmFitView();
       loadWsFromServer();
       setInterval(() => pollWsVersion(false), 5000);
@@ -7418,6 +9600,7 @@ UNIFIED_APP_PAGE = r"""<!DOCTYPE html>
 
 class BookmarkHandler(BaseHTTPRequestHandler):
     db_path = DB_PATH
+    catalyst_db_path = CATALYST_DB_PATH
     share_url = ""
     auth_password = ""
 
@@ -7583,7 +9766,7 @@ class BookmarkHandler(BaseHTTPRequestHandler):
             self.wfile.write(body)
             return
 
-        if parsed.path in ("/", "/brainstorm", "/diagrams", "/planner", "/batches", "/bookmarks"):
+        if parsed.path in ("/", "/brainstorm", "/diagrams", "/planner", "/batches", "/prompts", "/catalysts", "/bookmarks"):
             body = UNIFIED_APP_PAGE.encode("utf-8")
             self.send_response(HTTPStatus.OK)
             self.send_header("Content-Type", "text/html; charset=utf-8")
@@ -7611,6 +9794,10 @@ class BookmarkHandler(BaseHTTPRequestHandler):
                 {"browser": p["browser"], "browser_label": p["browser_label"], "profile": p["profile"]}
                 for p in profiles
             ])
+            return
+
+        if parsed.path == "/api/catalysts":
+            self._send_json(HTTPStatus.OK, fetch_catalysts_payload(self.catalyst_db_path))
             return
 
         if parsed.path == "/api/workspace/version":
@@ -7840,6 +10027,133 @@ class BookmarkHandler(BaseHTTPRequestHandler):
             self._handle_save_workspace()
             return
 
+        msync = re.match(r"^/api/catalysts/companies/(\d+)/sync-checklist$", parsed.path)
+        if msync:
+            cid = int(msync.group(1))
+            now = datetime.now().isoformat(timespec="seconds")
+            with CATALYST_DB_LOCK:
+                conn = get_catalyst_connection(self.catalyst_db_path)
+                try:
+                    row = conn.execute("SELECT company_notes FROM companies WHERE id=?", (cid,)).fetchone()
+                    if not row:
+                        self._send_json(HTTPStatus.NOT_FOUND, {"error": "Company not found"})
+                        return
+                    created_count = _sync_checklist_to_catalysts(conn, cid, row["company_notes"] or "", now)
+                    conn.commit()
+                finally:
+                    conn.close()
+            self._send_json(HTTPStatus.OK, {"ok": True, "id": cid, "created_checkpoints": created_count})
+            return
+
+        if parsed.path == "/api/catalysts/companies":
+            try:
+                data = self._read_json()
+            except json.JSONDecodeError:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Invalid JSON"})
+                return
+            name = (data.get("name") or "").strip()
+            if not name:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Company name is required"})
+                return
+            now = datetime.now().isoformat(timespec="seconds")
+            with CATALYST_DB_LOCK:
+                conn = get_catalyst_connection(self.catalyst_db_path)
+                try:
+                    cur = conn.execute(
+                        """
+                        INSERT INTO companies (name, ticker, sector, score, conviction, status, dated_catalysts, capacity_drivers, company_notes, created_at, updated_at)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            name,
+                            (data.get("ticker") or "").strip().upper(),
+                            (data.get("sector") or "").strip(),
+                            int(data.get("score") or 0),
+                            (data.get("conviction") or "High").strip(),
+                            (data.get("status") or "On Track").strip(),
+                            (data.get("dated_catalysts") or "").strip(),
+                            (data.get("capacity_drivers") or "").strip(),
+                            (data.get("company_notes") or ""),
+                            now, now,
+                        ),
+                    )
+                    conn.commit()
+                    cid = cur.lastrowid
+                finally:
+                    conn.close()
+            self._send_json(HTTPStatus.CREATED, {"id": cid})
+            return
+
+        if parsed.path == "/api/catalysts/items":
+            try:
+                data = self._read_json()
+            except json.JSONDecodeError:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Invalid JSON"})
+                return
+            company_id = int(data.get("company_id") or 0)
+            title = (data.get("title") or "").strip()
+            if not company_id or not title:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "company_id and title are required"})
+                return
+            now = datetime.now().isoformat(timespec="seconds")
+            with CATALYST_DB_LOCK:
+                conn = get_catalyst_connection(self.catalyst_db_path)
+                try:
+                    cur = conn.execute(
+                        """
+                        INSERT INTO catalysts (company_id, target_quarter, title, category, target_metric, actual_value, status, due_date, created_at, updated_at)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            company_id,
+                            (data.get("target_quarter") or "").strip(),
+                            title,
+                            (data.get("category") or "Pipeline").strip(),
+                            (data.get("target_metric") or "").strip(),
+                            (data.get("actual_value") or "").strip(),
+                            (data.get("status") or "Pending").strip(),
+                            (data.get("due_date") or "").strip(),
+                            now, now,
+                        ),
+                    )
+                    conn.commit()
+                    iid = cur.lastrowid
+                finally:
+                    conn.close()
+            self._send_json(HTTPStatus.CREATED, {"id": iid})
+            return
+
+        if parsed.path == "/api/catalysts/updates":
+            try:
+                data = self._read_json()
+            except json.JSONDecodeError:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Invalid JSON"})
+                return
+            company_id = int(data.get("company_id") or 0)
+            summary = (data.get("summary") or "").strip()
+            if not company_id or not summary:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "company_id and summary are required"})
+                return
+            now = datetime.now().isoformat(timespec="seconds")
+            entry_date = (data.get("entry_date") or datetime.now().strftime("%Y-%m-%d")).strip()
+            with CATALYST_DB_LOCK:
+                conn = get_catalyst_connection(self.catalyst_db_path)
+                try:
+                    cur = conn.execute(
+                        """
+                        INSERT INTO catalyst_updates (company_id, quarter, entry_date, summary, verdict, created_at)
+                        VALUES (?, ?, ?, ?, ?, ?)
+                        """,
+                        (company_id, (data.get("quarter") or "").strip(), entry_date, summary, (data.get("verdict") or "On Track").strip(), now),
+                    )
+                    conn.execute("UPDATE companies SET updated_at = ? WHERE id = ?", (now, company_id))
+                    conn.commit()
+                    uid = cur.lastrowid
+                finally:
+                    conn.close()
+            self._send_json(HTTPStatus.CREATED, {"id": uid})
+            return
+
         if parsed.path == "/api/files/save":
             try:
                 data = self._read_json()
@@ -8007,6 +10321,145 @@ class BookmarkHandler(BaseHTTPRequestHandler):
         if parsed.path == "/api/workspace":
             self._handle_save_workspace()
             return
+        mcn = re.match(r"^/api/catalysts/companies/(\d+)/notes$", parsed.path)
+        if mcn:
+            cid = int(mcn.group(1))
+            try:
+                data = self._read_json()
+            except json.JSONDecodeError:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Invalid JSON"})
+                return
+            now_dt = datetime.now()
+            now = now_dt.isoformat(timespec="seconds")
+            raw_notes = data.get("company_notes")
+            if raw_notes is None:
+                raw_notes = ""
+            stamped_notes = _stamp_company_notes_date(str(raw_notes), now_dt)
+            sync_flag = data.get("sync_checklist", True)
+            created_count = 0
+            with CATALYST_DB_LOCK:
+                conn = get_catalyst_connection(self.catalyst_db_path)
+                try:
+                    cur = conn.execute(
+                        "UPDATE companies SET company_notes=?, notes_updated_at=?, updated_at=? WHERE id=?",
+                        (stamped_notes, now if stamped_notes else "", now, cid),
+                    )
+                    if cur.rowcount == 0:
+                        self._send_json(HTTPStatus.NOT_FOUND, {"error": "Company not found"})
+                        return
+                    if sync_flag and stamped_notes:
+                        created_count = _sync_checklist_to_catalysts(conn, cid, stamped_notes, now)
+                    conn.commit()
+                finally:
+                    conn.close()
+            self._send_json(HTTPStatus.OK, {
+                "ok": True,
+                "id": cid,
+                "company_notes": stamped_notes,
+                "notes_updated_at": now if stamped_notes else "",
+                "created_checkpoints": created_count,
+            })
+            return
+
+        mc = re.match(r"^/api/catalysts/companies/(\d+)$", parsed.path)
+        if mc:
+            cid = int(mc.group(1))
+            try:
+                data = self._read_json()
+            except json.JSONDecodeError:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Invalid JSON"})
+                return
+            now = datetime.now().isoformat(timespec="seconds")
+            with CATALYST_DB_LOCK:
+                conn = get_catalyst_connection(self.catalyst_db_path)
+                try:
+                    if "company_notes" in data:
+                        cur = conn.execute(
+                            """
+                            UPDATE companies SET name=?, ticker=?, sector=?, score=?, conviction=?, status=?,
+                                dated_catalysts=?, capacity_drivers=?, company_notes=?, updated_at=?
+                            WHERE id=?
+                            """,
+                            (
+                                (data.get("name") or "").strip(),
+                                (data.get("ticker") or "").strip().upper(),
+                                (data.get("sector") or "").strip(),
+                                int(data.get("score") or 0),
+                                (data.get("conviction") or "High").strip(),
+                                (data.get("status") or "On Track").strip(),
+                                (data.get("dated_catalysts") or "").strip(),
+                                (data.get("capacity_drivers") or "").strip(),
+                                str(data.get("company_notes") or ""),
+                                now, cid,
+                            ),
+                        )
+                    else:
+                        cur = conn.execute(
+                            """
+                            UPDATE companies SET name=?, ticker=?, sector=?, score=?, conviction=?, status=?,
+                                dated_catalysts=?, capacity_drivers=?, updated_at=?
+                            WHERE id=?
+                            """,
+                            (
+                                (data.get("name") or "").strip(),
+                                (data.get("ticker") or "").strip().upper(),
+                                (data.get("sector") or "").strip(),
+                                int(data.get("score") or 0),
+                                (data.get("conviction") or "High").strip(),
+                                (data.get("status") or "On Track").strip(),
+                                (data.get("dated_catalysts") or "").strip(),
+                                (data.get("capacity_drivers") or "").strip(),
+                                now, cid,
+                            ),
+                        )
+                    conn.commit()
+                    if cur.rowcount == 0:
+                        self._send_json(HTTPStatus.NOT_FOUND, {"error": "Company not found"})
+                        return
+                finally:
+                    conn.close()
+            self._send_json(HTTPStatus.OK, {"ok": True, "id": cid})
+            return
+
+        mi = re.match(r"^/api/catalysts/items/(\d+)$", parsed.path)
+        if mi:
+            iid = int(mi.group(1))
+            try:
+                data = self._read_json()
+            except json.JSONDecodeError:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Invalid JSON"})
+                return
+            now = datetime.now().isoformat(timespec="seconds")
+            with CATALYST_DB_LOCK:
+                conn = get_catalyst_connection(self.catalyst_db_path)
+                try:
+                    row = conn.execute("SELECT * FROM catalysts WHERE id = ?", (iid,)).fetchone()
+                    if not row:
+                        self._send_json(HTTPStatus.NOT_FOUND, {"error": "Catalyst item not found"})
+                        return
+                    conn.execute(
+                        """
+                        UPDATE catalysts SET target_quarter=?, title=?, category=?, target_metric=?,
+                            actual_value=?, status=?, due_date=?, updated_at=?
+                        WHERE id=?
+                        """,
+                        (
+                            (data.get("target_quarter") if "target_quarter" in data else row["target_quarter"]).strip(),
+                            (data.get("title") if "title" in data else row["title"]).strip(),
+                            (data.get("category") if "category" in data else row["category"]).strip(),
+                            (data.get("target_metric") if "target_metric" in data else row["target_metric"]).strip(),
+                            (data.get("actual_value") if "actual_value" in data else row["actual_value"]).strip(),
+                            (data.get("status") if "status" in data else row["status"]).strip(),
+                            (data.get("due_date") if "due_date" in data else row["due_date"]).strip(),
+                            now, iid,
+                        ),
+                    )
+                    conn.commit()
+                finally:
+                    conn.close()
+            self._send_json(HTTPStatus.OK, {"ok": True, "id": iid})
+            return
+
         m = re.match(r"^/api/bookmarks/(\d+)$", parsed.path)
         if not m:
             self._send_json(HTTPStatus.NOT_FOUND, {"error": "Not found"})
@@ -8088,6 +10541,27 @@ class BookmarkHandler(BaseHTTPRequestHandler):
             except OSError as exc:
                 self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
             return
+        for pat, tbl in (
+            (r"^/api/catalysts/companies/(\d+)$", "companies"),
+            (r"^/api/catalysts/items/(\d+)$", "catalysts"),
+            (r"^/api/catalysts/updates/(\d+)$", "catalyst_updates"),
+        ):
+            mm = re.match(pat, parsed.path)
+            if mm:
+                rid = int(mm.group(1))
+                with CATALYST_DB_LOCK:
+                    conn = get_catalyst_connection(self.catalyst_db_path)
+                    try:
+                        cur = conn.execute(f"DELETE FROM {tbl} WHERE id = ?", (rid,))
+                        conn.commit()
+                        if cur.rowcount == 0:
+                            self._send_json(HTTPStatus.NOT_FOUND, {"error": "Record not found"})
+                            return
+                    finally:
+                        conn.close()
+                self._send_json(HTTPStatus.OK, {"deleted": rid})
+                return
+
         m = re.match(r"^/api/bookmarks/(\d+)$", parsed.path)
         if not m:
             self._send_json(HTTPStatus.NOT_FOUND, {"error": "Not found"})
@@ -8113,19 +10587,22 @@ def run_server(
     password: str = "",
     data_dir: str = "",
 ) -> None:
-    global DATA_DIR, DB_PATH, MINDMAPS_DIR, DIAGRAMS_DIR
+    global DATA_DIR, DB_PATH, CATALYST_DB_PATH, MINDMAPS_DIR, DIAGRAMS_DIR
     if data_dir:
         DATA_DIR = os.path.abspath(data_dir)
         DB_PATH = os.path.join(DATA_DIR, "bookmarks.db")
+        CATALYST_DB_PATH = os.path.join(DATA_DIR, "catalysts.db")
         MINDMAPS_DIR = os.path.join(DATA_DIR, "mindmaps")
         DIAGRAMS_DIR = os.path.join(DATA_DIR, "diagrams")
     os.makedirs(DATA_DIR, exist_ok=True)
     ensure_workspace_dirs()
     init_db(DB_PATH)
+    init_catalyst_db(CATALYST_DB_PATH)
     lan_ip = get_lan_ip()
     share_url = f"http://{lan_ip}:{port}"
     BookmarkHandler.share_url = share_url
     BookmarkHandler.db_path = DB_PATH
+    BookmarkHandler.catalyst_db_path = CATALYST_DB_PATH
     BookmarkHandler.auth_password = password or ""
 
     server = ThreadingHTTPServer((host, port), BookmarkHandler)
@@ -8136,6 +10613,7 @@ def run_server(
     print(f"  Hostname  : http://{socket.gethostname()}:{port}")
     print(f"  Data Dir  : {DATA_DIR}")
     print(f"  Database  : {DB_PATH}")
+    print(f"  Catalysts : {CATALYST_DB_PATH}")
     print(f"  Auth      : {'Password enabled' if BookmarkHandler.auth_password else 'Disabled (open access)'}")
     print("=" * 60)
     print("Press Ctrl+C to stop.")
