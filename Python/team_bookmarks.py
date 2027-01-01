@@ -24,8 +24,10 @@ Usage:
 """
 
 import argparse
+import csv
 import hashlib
 import hmac
+import io
 import json
 import secrets
 import os
@@ -430,6 +432,7 @@ def init_catalyst_db(db_path: str = CATALYST_DB_PATH) -> None:
                     capacity_drivers TEXT NOT NULL DEFAULT '',
                     company_notes TEXT NOT NULL DEFAULT '',
                     notes_updated_at TEXT NOT NULL DEFAULT '',
+                    scorecard_json TEXT NOT NULL DEFAULT '{}',
                     created_at TEXT NOT NULL,
                     updated_at TEXT NOT NULL
                 )
@@ -440,6 +443,8 @@ def init_catalyst_db(db_path: str = CATALYST_DB_PATH) -> None:
                 conn.execute("ALTER TABLE companies ADD COLUMN company_notes TEXT NOT NULL DEFAULT ''")
             if "notes_updated_at" not in _c_cols:
                 conn.execute("ALTER TABLE companies ADD COLUMN notes_updated_at TEXT NOT NULL DEFAULT ''")
+            if "scorecard_json" not in _c_cols:
+                conn.execute("ALTER TABLE companies ADD COLUMN scorecard_json TEXT NOT NULL DEFAULT '{}'")
             conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS catalysts (
@@ -611,9 +616,373 @@ def fetch_catalysts_payload(db_path: str = CATALYST_DB_PATH) -> dict:
     for up in updates:
         updates_by_co.setdefault(up["company_id"], []).append(up)
     for c in companies:
+        try:
+            c["scorecard"] = json.loads(c.get("scorecard_json") or "{}")
+            if not isinstance(c["scorecard"], dict):
+                c["scorecard"] = {}
+        except (TypeError, json.JSONDecodeError):
+            c["scorecard"] = {}
         c["items"] = items_by_co.get(c["id"], [])
         c["updates"] = updates_by_co.get(c["id"], [])
     return {"db_path": db_path, "companies": companies}
+
+
+def build_catalysts_export(db_path: str = CATALYST_DB_PATH, fmt: str = "json") -> tuple:
+    """Return (content_bytes, content_type, filename) for catalyst portfolio export."""
+    payload = fetch_catalysts_payload(db_path)
+    companies = payload["companies"]
+    stamp = datetime.now().strftime("%Y%m%d")
+    fmt = (fmt or "json").lower().strip()
+    if fmt == "csv":
+        buf = io.StringIO()
+        writer = csv.writer(buf)
+        writer.writerow([
+            "Company", "Ticker", "Sector", "Score", "Conviction", "Company Status",
+            "Quarter", "Category", "Checkpoint", "Target Metric", "Actual Value",
+            "Checkpoint Status", "Due Date", "Updated At",
+        ])
+        for c in companies:
+            items = c.get("items") or []
+            if not items:
+                writer.writerow([
+                    c["name"], c["ticker"], c["sector"], c["score"], c["conviction"], c["status"],
+                    "", "", "", "", "", "", "", c.get("updated_at", ""),
+                ])
+            for it in items:
+                writer.writerow([
+                    c["name"], c["ticker"], c["sector"], c["score"], c["conviction"], c["status"],
+                    it.get("target_quarter", ""), it.get("category", ""), it.get("title", ""),
+                    it.get("target_metric", ""), it.get("actual_value", ""), it.get("status", ""),
+                    it.get("due_date", ""), it.get("updated_at", ""),
+                ])
+        return (
+            buf.getvalue().encode("utf-8-sig"),
+            "text/csv; charset=utf-8",
+            f"catalysts-export-{stamp}.csv",
+        )
+    if fmt in ("md", "markdown"):
+        lines = [
+            f"# Inflection & Catalyst Portfolio Brief ({datetime.now().strftime('%d %b %Y')})",
+            "",
+        ]
+        all_items = [it for c in companies for it in (c.get("items") or [])]
+        verified = sum(1 for it in all_items if it.get("status") == "Verified")
+        pending = sum(1 for it in all_items if it.get("status") == "Pending")
+        delayed = sum(1 for it in all_items if it.get("status") == "Delayed")
+        missed = sum(1 for it in all_items if it.get("status") == "Missed")
+        lines.append(
+            f"**Tracked:** {len(companies)} companies · **Checkpoints:** {len(all_items)} total "
+            f"({verified} verified, {pending} pending, {delayed} delayed, {missed} missed)"
+        )
+        lines.extend(["", "| Company | Ticker | Score | Conviction | Status | Verified |", "| --- | --- | ---: | --- | --- | ---: |"])
+        for c in companies:
+            its = c.get("items") or []
+            dn = sum(1 for i in its if i.get("status") == "Verified")
+            lines.append(f"| {c['name']} | {c['ticker']} | {c['score']} | {c['conviction']} | {c['status']} | {dn}/{len(its)} |")
+        for c in companies:
+            lines.extend(["", f"## {c['name']} ({c['ticker'] or '—'}) — {c['score']}/100 · {c['status']}"])
+            if c.get("sector"):
+                lines.append(f"*Sector:* {c['sector']} · *Conviction:* {c['conviction']}")
+            if c.get("dated_catalysts"):
+                lines.extend(["", f"**Dated Catalysts:** {c['dated_catalysts']}"])
+            if c.get("capacity_drivers"):
+                lines.extend(["", f"**Capacity & Margin Drivers:** {c['capacity_drivers']}"])
+            its = c.get("items") or []
+            if its:
+                lines.extend(["", "| Quarter | Category | Checkpoint | Target | Actual | Status | Due |", "| --- | --- | --- | --- | --- | --- | --- |"])
+                for it in its:
+                    lines.append(
+                        f"| {it.get('target_quarter','')} | {it.get('category','')} | "
+                        f"{str(it.get('title','')).replace('|', '/')} | {str(it.get('target_metric','')).replace('|', '/')} | "
+                        f"{str(it.get('actual_value','')).replace('|', '/')} | {it.get('status','')} | {it.get('due_date','')} |"
+                    )
+            ups = c.get("updates") or []
+            if ups:
+                lines.extend(["", "**Recent Updates:**"])
+                for u in ups[:5]:
+                    lines.append(f"- **{u.get('quarter','')} ({u.get('entry_date','')}, {u.get('verdict','')})**: {u.get('summary','')}")
+        return (
+            "\n".join(lines).encode("utf-8"),
+            "text/markdown; charset=utf-8",
+            f"catalysts-brief-{stamp}.md",
+        )
+    out = {
+        "exported_at": datetime.now().isoformat(timespec="seconds"),
+        "version": 1,
+        "companies": companies,
+    }
+    return (
+        json.dumps(out, indent=2, ensure_ascii=False).encode("utf-8"),
+        "application/json; charset=utf-8",
+        f"catalysts-backup-{stamp}.json",
+    )
+
+
+def generate_qr_svg(text: str, scale: int = 6, border: int = 4) -> str:
+    """Zero-dependency pure-Python ISO/IEC 18004 QR Code SVG generator (Byte mode, ECC-L, V1-V6)."""
+    data = (text or "").encode("utf-8")
+    # Version specs (ECC Level L): (version, total_codewords, ec_codewords_per_block, num_blocks, data_capacity_bytes, align_pos)
+    specs = [
+        (1, 26, 7, 1, 17, []),
+        (2, 44, 10, 1, 32, [6, 18]),
+        (3, 70, 15, 1, 53, [6, 22]),
+        (4, 100, 20, 1, 78, [6, 26]),
+        (5, 134, 26, 1, 106, [6, 30]),
+        (6, 172, 18, 2, 134, [6, 34]),
+    ]
+    spec = None
+    for s in specs:
+        if len(data) <= s[4]:
+            spec = s
+            break
+    if spec is None:
+        # Truncate gracefully if absurdly long URL
+        spec = specs[-1]
+        data = data[: spec[4]]
+    ver, total_cw, ec_cw, num_blocks, _, align_pos = spec
+    data_cw_total = total_cw - ec_cw * num_blocks
+
+    # GF(256) exp/log tables with primitive polynomial 0x11d
+    exp_t = [0] * 512
+    log_t = [0] * 256
+    x = 1
+    for i in range(255):
+        exp_t[i] = x
+        log_t[x] = i
+        x <<= 1
+        if x & 0x100:
+            x ^= 0x11D
+    for i in range(255, 512):
+        exp_t[i] = exp_t[i - 255]
+
+    def gf_mul(a: int, b: int) -> int:
+        return 0 if a == 0 or b == 0 else exp_t[log_t[a] + log_t[b]]
+
+    def rs_gen(degree: int) -> list:
+        poly = [1]
+        for i in range(degree):
+            nxt = [0] * (len(poly) + 1)
+            factor = exp_t[i]
+            for j, coef in enumerate(poly):
+                nxt[j] ^= coef
+                nxt[j + 1] ^= gf_mul(coef, factor)
+            poly = nxt
+        return poly
+
+    def rs_rem(msg: list, ec_len: int) -> list:
+        gen = rs_gen(ec_len)
+        rem = [0] * ec_len
+        for b in msg:
+            lead = b ^ rem[0]
+            rem = rem[1:] + [0]
+            if lead != 0:
+                for i in range(ec_len):
+                    rem[i] ^= gf_mul(gen[i + 1], lead)
+        return rem
+
+    # Bit stream: mode 0100 (Byte), 8-bit length, payload, terminator, pad bytes
+    bits = []
+    def push_bits(val: int, length: int) -> None:
+        for i in range(length - 1, -1, -1):
+            bits.append((val >> i) & 1)
+
+    push_bits(0b0100, 4)
+    push_bits(len(data), 8)
+    for b in data:
+        push_bits(b, 8)
+    max_bits = data_cw_total * 8
+    push_bits(0, min(4, max_bits - len(bits)))
+    while len(bits) % 8 != 0:
+        bits.append(0)
+    codewords = [int("".join(str(b) for b in bits[i : i + 8]), 2) for i in range(0, len(bits), 8)]
+    pad_seq = (0xEC, 0x11)
+    pi = 0
+    while len(codewords) < data_cw_total:
+        codewords.append(pad_seq[pi & 1])
+        pi += 1
+
+    # Split into blocks and compute ECC
+    block_size = data_cw_total // num_blocks
+    data_blocks = [codewords[i * block_size : (i + 1) * block_size] for i in range(num_blocks)]
+    ecc_blocks = [rs_rem(blk, ec_cw) for blk in data_blocks]
+    interleaved = []
+    for i in range(block_size):
+        for blk in data_blocks:
+            interleaved.append(blk[i])
+    for i in range(ec_cw):
+        for eblk in ecc_blocks:
+            interleaved.append(eblk[i])
+
+    # Build module matrix
+    size = 17 + 4 * ver
+    grid = [[None] * size for _ in range(size)]
+    reserved = [[False] * size for _ in range(size)]
+
+    def set_mod(r: int, c: int, val: int, res: bool = True) -> None:
+        if 0 <= r < size and 0 <= c < size:
+            grid[r][c] = 1 if val else 0
+            if res:
+                reserved[r][c] = True
+
+    def place_finder(tr: int, tc: int) -> None:
+        for dr in range(-1, 8):
+            for dc in range(-1, 8):
+                r, c = tr + dr, tc + dc
+                if 0 <= r < size and 0 <= c < size:
+                    in_outer = 0 <= dr <= 6 and 0 <= dc <= 6
+                    if not in_outer:
+                        set_mod(r, c, 0)
+                    else:
+                        dark = (dr in (0, 6) or dc in (0, 6) or (2 <= dr <= 4 and 2 <= dc <= 4))
+                        set_mod(r, c, 1 if dark else 0)
+
+    place_finder(0, 0)
+    place_finder(0, size - 7)
+    place_finder(size - 7, 0)
+
+    # Timing patterns
+    for i in range(8, size - 8):
+        v = 1 if i % 2 == 0 else 0
+        set_mod(6, i, v)
+        set_mod(i, 6, v)
+
+    # Alignment patterns
+    if align_pos:
+        for ar in align_pos:
+            for ac in align_pos:
+                if reserved[ar][ac]:
+                    continue
+                for dr in range(-2, 3):
+                    for dc in range(-2, 3):
+                        dark = max(abs(dr), abs(dc)) in (0, 2)
+                        set_mod(ar + dr, ac + dc, 1 if dark else 0)
+
+    # Reserve format info + dark module
+    for i in range(9):
+        if i != 6:
+            reserved[8][i] = True
+            reserved[i][8] = True
+    for i in range(8):
+        reserved[8][size - 1 - i] = True
+        reserved[size - 1 - i][8] = True
+    set_mod(4 * ver + 9, 8, 1)
+
+    # Place data bits (upward/downward zig-zag)
+    data_bits = []
+    for cw in interleaved:
+        for i in range(7, -1, -1):
+            data_bits.append((cw >> i) & 1)
+    bit_idx = 0
+    col = size - 1
+    upward = True
+    while col > 0:
+        if col == 6:
+            col -= 1
+        rows = range(size - 1, -1, -1) if upward else range(size)
+        for r in rows:
+            for dc in (0, -1):
+                c = col + dc
+                if not reserved[r][c]:
+                    grid[r][c] = data_bits[bit_idx] if bit_idx < len(data_bits) else 0
+                    bit_idx += 1
+        col -= 2
+        upward = not upward
+
+    # Format info helper (ECC level L = 01)
+    def format_bits(mask: int) -> int:
+        fmt_data = (0b01 << 3) | mask
+        d = fmt_data << 10
+        poly = 0b10100110111
+        for i in range(14, 9, -1):
+            if (d >> i) & 1:
+                d ^= poly << (i - 10)
+        return ((fmt_data << 10) | d) ^ 0b101010000010010
+
+    def apply_mask_and_format(mask: int) -> list:
+        m = [row[:] for row in grid]
+        for r in range(size):
+            for c in range(size):
+                if not reserved[r][c]:
+                    cond = (
+                        ((r + c) % 2 == 0) if mask == 0 else
+                        (r % 2 == 0) if mask == 1 else
+                        (c % 3 == 0) if mask == 2 else
+                        ((r + c) % 3 == 0) if mask == 3 else
+                        (((r // 2) + (c // 3)) % 2 == 0) if mask == 4 else
+                        (((r * c) % 2 + (r * c) % 3) == 0) if mask == 5 else
+                        ((((r * c) % 2 + (r * c) % 3) % 2) == 0) if mask == 6 else
+                        ((((r + c) % 2 + (r * c) % 3) % 2) == 0)
+                    )
+                    if cond:
+                        m[r][c] ^= 1
+        fb = format_bits(mask)
+        # Place format bits around top-left finder
+        coords1 = [
+            (8, 0), (8, 1), (8, 2), (8, 3), (8, 4), (8, 5), (8, 7), (8, 8),
+            (7, 8), (5, 8), (4, 8), (3, 8), (2, 8), (1, 8), (0, 8),
+        ]
+        coords2 = [
+            (size - 1, 8), (size - 2, 8), (size - 3, 8), (size - 4, 8),
+            (size - 5, 8), (size - 6, 8), (size - 7, 8),
+            (8, size - 8), (8, size - 7), (8, size - 6), (8, size - 5),
+            (8, size - 4), (8, size - 3), (8, size - 2), (8, size - 1),
+        ]
+        for i in range(15):
+            bit = (fb >> i) & 1
+            r1, c1 = coords1[14 - i]
+            m[r1][c1] = bit
+            r2, c2 = coords2[14 - i]
+            m[r2][c2] = bit
+        return m
+
+    def penalty(m: list) -> int:
+        p = 0
+        for r in range(size):
+            run = 1
+            for c in range(1, size):
+                if m[r][c] == m[r][c - 1]:
+                    run += 1
+                else:
+                    if run >= 5:
+                        p += run - 2
+                    run = 1
+            if run >= 5:
+                p += run - 2
+        for c in range(size):
+            run = 1
+            for r in range(1, size):
+                if m[r][c] == m[r - 1][c]:
+                    run += 1
+                else:
+                    if run >= 5:
+                        p += run - 2
+                    run = 1
+            if run >= 5:
+                p += run - 2
+        for r in range(size - 1):
+            for c in range(size - 1):
+                s = m[r][c] + m[r][c + 1] + m[r + 1][c] + m[r + 1][c + 1]
+                if s in (0, 4):
+                    p += 3
+        dark = sum(sum(row) for row in m)
+        p += abs(dark * 100 // (size * size) - 50) // 5 * 10
+        return p
+
+    best_mat = min((apply_mask_and_format(mk) for mk in range(8)), key=penalty)
+    dim = (size + border * 2) * scale
+    paths = []
+    for r in range(size):
+        for c in range(size):
+            if best_mat[r][c]:
+                px = (c + border) * scale
+                py = (r + border) * scale
+                paths.append(f"M{px},{py}h{scale}v{scale}h-{scale}z")
+    return (
+        f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {dim} {dim}" '
+        f'width="{dim}" height="{dim}" shape-rendering="crispEdges">'
+        f'<rect width="{dim}" height="{dim}" fill="#ffffff"/>'
+        f'<path d="{"".join(paths)}" fill="#0f172a"/></svg>'
+    )
 
 
 def get_connection(db_path: str = DB_PATH) -> sqlite3.Connection:
@@ -844,8 +1213,8 @@ PWA_ICON_SVG = """<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 192 192">
 PWA_MANIFEST_JSON = json.dumps({
     "name": "Task Studio",
     "short_name": "Task Studio",
-    "description": "Mind Map, Flow Diagrams, 30-minute Time Planner, Batch Clock & Team Bookmarks",
-    "start_url": "/",
+    "description": "Mind Map, Flow Diagrams, 30-minute Time Planner, Focus Mode, Catalysts & Team Bookmarks",
+    "start_url": "/#planner",
     "display": "standalone",
     "orientation": "any",
     "theme_color": "#0f172a",
@@ -855,10 +1224,16 @@ PWA_MANIFEST_JSON = json.dumps({
         {"src": "/icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "any maskable"},
         {"src": "/icon.svg", "sizes": "any", "type": "image/svg+xml"},
     ],
+    "shortcuts": [
+        {"name": "Time Planner", "short_name": "Tasks", "url": "/#planner", "icons": [{"src": "/icon-192.png", "sizes": "192x192"}]},
+        {"name": "Catalyst Tracker", "short_name": "Catalysts", "url": "/#catalysts", "icons": [{"src": "/icon-192.png", "sizes": "192x192"}]},
+        {"name": "Mind Map", "short_name": "Mind Map", "url": "/#mindmap", "icons": [{"src": "/icon-192.png", "sizes": "192x192"}]},
+        {"name": "Quick Capture", "short_name": "Quick Add", "url": "/#quick-add", "icons": [{"src": "/icon-192.png", "sizes": "192x192"}]},
+    ],
 }, indent=2)
 
-PWA_SW_JS = """const CACHE_NAME = 'task-studio-shell-v1';
-const SHELL_URLS = ['/', '/manifest.json', '/icon.svg', '/icon-192.png'];
+PWA_SW_JS = """const CACHE_NAME = 'task-studio-shell-v2';
+const SHELL_URLS = ['/', '/manifest.json', '/icon.svg', '/icon-192.png', '/icon-512.png'];
 
 self.addEventListener('install', (event) => {
   event.waitUntil(
@@ -3310,6 +3685,406 @@ UNIFIED_APP_PAGE = r"""<!DOCTYPE html>
       border-radius: 10px;
       color: var(--muted);
     }
+    /* =====================================================================
+       NEW FEATURES: Focus Mode, Analytics, Smart Schedule, Catalyst Pro & Mobile Shell
+       ===================================================================== */
+    /* 1. Task Manager Analytics Strip */
+    .pl-analytics-strip {
+      margin-bottom: 12px;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      overflow: hidden;
+      box-shadow: var(--shadow-sm);
+    }
+    .pl-analytics-summary {
+      list-style: none;
+      cursor: pointer;
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      padding: 10px 14px;
+      background: var(--surface-alt);
+      font-size: 0.84rem;
+      font-weight: 700;
+      user-select: none;
+    }
+    .pl-analytics-summary::-webkit-details-marker { display: none; }
+    .pl-analytics-badges { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+    .pl-analytics-body {
+      padding: 12px 14px;
+      display: grid;
+      grid-template-columns: repeat(4, minmax(0, 1fr)) 1.5fr;
+      gap: 12px;
+      align-items: center;
+      border-top: 1px solid var(--border-subtle);
+    }
+    .pl-stat-box {
+      background: var(--bg);
+      border: 1px solid var(--border-subtle);
+      border-radius: 10px;
+      padding: 10px 12px;
+    }
+    .pl-stat-box strong { display: block; font-size: 1.2rem; font-family: var(--font-mono); color: var(--text); }
+    .pl-stat-box span { font-size: 0.72rem; color: var(--muted); }
+    .pl-chart-box {
+      background: var(--bg);
+      border: 1px solid var(--border-subtle);
+      border-radius: 10px;
+      padding: 8px 12px;
+    }
+    .pl-chart-box svg { width: 100%; height: 96px; display: block; }
+    @media (max-width: 1024px) {
+      .pl-analytics-body { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+      .pl-chart-box { grid-column: 1 / -1; }
+    }
+
+    /* 2. Floating Focus Timer Mini-Bar & Modal */
+    .focus-minibar {
+      position: fixed;
+      left: 50%;
+      bottom: 18px;
+      transform: translateX(-50%);
+      z-index: 95;
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      padding: 8px 14px;
+      border-radius: 999px;
+      background: var(--header-bg, #0f172a);
+      color: var(--header-text, #f8fafc);
+      box-shadow: 0 10px 28px rgba(15, 23, 42, 0.35);
+      font-size: 0.84rem;
+      max-width: calc(100vw - 24px);
+    }
+    .focus-minibar[hidden] { display: none; }
+    .focus-minibar-time { font-family: var(--font-mono); font-weight: 800; font-size: 0.96rem; letter-spacing: 0.03em; }
+    .focus-minibar-title { max-width: 180px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; opacity: 0.9; }
+    .focus-ring-wrap {
+      display: grid;
+      place-items: center;
+      position: relative;
+      width: 210px;
+      height: 210px;
+      margin: 6px auto 12px;
+    }
+    .focus-ring-wrap svg { width: 210px; height: 210px; transform: rotate(-90deg); }
+    .focus-ring-center {
+      position: absolute;
+      inset: 0;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      pointer-events: none;
+    }
+    .focus-time-big { font-family: var(--font-mono); font-size: 2.35rem; font-weight: 800; line-height: 1; }
+    .focus-phase-lbl { font-size: 0.74rem; text-transform: uppercase; letter-spacing: 0.08em; color: var(--muted); margin-top: 6px; font-weight: 700; }
+    .focus-preset-row { display: flex; flex-wrap: wrap; gap: 6px; justify-content: center; margin-bottom: 10px; }
+    .focus-controls { display: flex; flex-wrap: wrap; gap: 8px; justify-content: center; }
+
+    /* Recurrence badge & auto-plan strip */
+    .pl-smart-bar {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+      align-items: center;
+      padding: 8px 10px;
+      background: var(--surface-alt);
+      border: 1px dashed var(--border);
+      border-radius: 8px;
+      font-size: 0.76rem;
+    }
+    .pill-teal { background: rgba(13, 148, 136, 0.14); color: #0f766e; border-color: rgba(13, 148, 136, 0.3); }
+    [data-theme="dark"] .pill-teal { background: rgba(45, 212, 191, 0.16); color: #5eead4; border-color: rgba(45, 212, 191, 0.35); }
+
+    /* 3. Catalyst Health Alerts Banner, Roadmap, Conviction Matrix & Scorecard */
+    .cat-alerts-banner {
+      display: grid;
+      gap: 6px;
+      margin-bottom: 12px;
+      padding: 10px 12px;
+      border-radius: 10px;
+      border: 1px solid color-mix(in srgb, var(--amber) 45%, var(--border));
+      background: var(--amber-soft);
+      font-size: 0.8rem;
+    }
+    .cat-alerts-banner[hidden] { display: none; }
+    .cat-alerts-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 6px; font-weight: 700; }
+    .cat-alert-chips { display: flex; flex-wrap: wrap; gap: 6px; }
+    .cat-alert-chip {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      padding: 4px 8px;
+      border-radius: 999px;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      font-size: 0.73rem;
+      cursor: pointer;
+      color: var(--text);
+    }
+    .cat-alert-chip:hover { border-color: var(--accent); }
+    .cat-alert-chip.sev-red { border-color: var(--red); color: var(--red); }
+    .cat-alert-chip.sev-amber { border-color: var(--amber); }
+
+    .cat-roadmap-wrap {
+      overflow-x: auto;
+      -webkit-overflow-scrolling: touch;
+      padding-bottom: 6px;
+    }
+    .cat-roadmap-grid {
+      display: grid;
+      grid-auto-flow: column;
+      grid-auto-columns: minmax(265px, 310px);
+      gap: 12px;
+      align-items: start;
+    }
+    .cat-qtr-col {
+      background: var(--bg);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      overflow: hidden;
+    }
+    .cat-qtr-head {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      padding: 9px 12px;
+      background: var(--surface-alt);
+      border-bottom: 1px solid var(--border-subtle);
+      font-weight: 700;
+      font-size: 0.85rem;
+      font-family: var(--font-mono);
+    }
+    .cat-qtr-items { padding: 8px; display: grid; gap: 8px; }
+    .cat-rm-card {
+      background: var(--surface);
+      border: 1px solid var(--border-subtle);
+      border-left: 3px solid var(--accent);
+      border-radius: 8px;
+      padding: 8px 10px;
+      display: grid;
+      gap: 5px;
+      font-size: 0.78rem;
+    }
+    .cat-rm-card.st-verified { border-left-color: var(--green); background: var(--green-soft); }
+    .cat-rm-card.st-delayed { border-left-color: var(--amber); background: var(--amber-soft); }
+    .cat-rm-card.st-missed { border-left-color: var(--red); background: var(--red-soft); }
+    .cat-rm-card.is-due-soon { box-shadow: 0 0 0 1px var(--amber); }
+
+    .cat-matrix-card {
+      background: var(--bg);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 14px;
+      display: grid;
+      gap: 10px;
+    }
+    .cat-matrix-svg { width: 100%; max-height: 430px; display: block; background: var(--surface); border: 1px solid var(--border-subtle); border-radius: 10px; }
+    .cat-matrix-legend { display: flex; flex-wrap: wrap; gap: 12px; font-size: 0.75rem; color: var(--muted); align-items: center; }
+    .cat-legend-dot { width: 10px; height: 10px; border-radius: 50%; display: inline-block; margin-right: 4px; vertical-align: middle; }
+    .cat-card.is-highlight {
+      box-shadow: 0 0 0 2px var(--accent), var(--shadow-md);
+      transition: box-shadow 0.25s ease;
+    }
+
+    /* Scorecard Sliders */
+    .cat-scorecard-box {
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 10px 12px;
+      background: var(--surface-alt);
+      display: grid;
+      gap: 8px;
+    }
+    .cat-scorecard-head { display: flex; justify-content: space-between; align-items: center; font-size: 0.82rem; font-weight: 700; }
+    .cat-sc-row { display: grid; grid-template-columns: 145px 1fr 34px; gap: 8px; align-items: center; font-size: 0.78rem; }
+    .cat-sc-row input[type="range"] { width: 100%; accent-color: var(--accent); }
+    .cat-sc-val { font-family: var(--font-mono); font-weight: 700; text-align: right; }
+    @media (max-width: 520px) {
+      .cat-sc-row { grid-template-columns: 115px 1fr 28px; }
+    }
+
+    /* 4. Universal Quick-Add FAB & Mobile Bottom Nav + More Sheet */
+    .toast { bottom: 86px !important; }
+    .quick-fab {
+      position: fixed;
+      right: 20px;
+      bottom: 22px;
+      z-index: 96;
+      width: 54px;
+      height: 54px;
+      border-radius: 50%;
+      border: 0;
+      background: var(--accent);
+      color: #fff;
+      font-size: 1.65rem;
+      font-weight: 700;
+      line-height: 1;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      cursor: pointer;
+      box-shadow: 0 8px 24px rgba(37, 99, 235, 0.38);
+      transition: transform 0.14s ease, filter 0.14s ease;
+    }
+    .quick-fab:hover { transform: scale(1.06); filter: brightness(1.06); }
+    .quick-fab:active { transform: scale(0.96); }
+
+    .mobile-bottom-nav { display: none; }
+    .mobile-more-sheet {
+      position: fixed;
+      inset: 0;
+      z-index: 120;
+      background: rgba(10, 15, 25, 0.5);
+      display: flex;
+      align-items: flex-end;
+    }
+    .mobile-more-sheet[hidden] { display: none; }
+    .mobile-more-card {
+      width: 100%;
+      background: var(--surface);
+      border-top: 1px solid var(--border);
+      border-radius: 18px 18px 0 0;
+      padding: 14px 16px max(22px, env(safe-area-inset-bottom));
+      display: grid;
+      gap: 10px;
+      box-shadow: 0 -10px 30px rgba(0, 0, 0, 0.25);
+    }
+    .mobile-more-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
+    .mobile-more-item {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      padding: 12px;
+      border-radius: 10px;
+      border: 1px solid var(--border);
+      background: var(--surface-alt);
+      color: var(--text);
+      font-size: 0.86rem;
+      font-weight: 600;
+      cursor: pointer;
+      text-align: left;
+    }
+
+    .qa-chip-row { display: flex; flex-wrap: wrap; gap: 6px; }
+    .qa-chip {
+      padding: 6px 11px;
+      border-radius: 999px;
+      border: 1px solid var(--border);
+      background: var(--surface-alt);
+      color: var(--text);
+      font-size: 0.78rem;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    .qa-chip.is-active { background: var(--accent); color: #fff; border-color: var(--accent); }
+
+    .qr-box {
+      display: grid;
+      place-items: center;
+      padding: 16px;
+      background: #fff;
+      border-radius: 12px;
+      border: 1px solid var(--border);
+      margin: 0 auto;
+    }
+    .qr-box img { width: 220px; height: 220px; display: block; image-rendering: pixelated; }
+
+    @media (max-width: 768px) {
+      html, body, .app-shell, .view-pane { overflow-x: clip; max-width: 100%; }
+      .pl-grid > *, .pl-left, .pl-card, .panel, .pl-top-strip, .pl-day-sched, .pl-analytics-strip {
+        min-width: 0 !important;
+        max-width: 100% !important;
+        box-sizing: border-box;
+      }
+      .pl-cal-toolbar, .sec-head, .pl-day-sched-head, .pl-smart-bar {
+        flex-wrap: wrap;
+        min-width: 0;
+      }
+      .pl-grid .segmented { flex-wrap: wrap; }
+      .pl-clock-wrap { flex-wrap: wrap; justify-content: center; text-align: center; }
+      .pl-slots { overflow-x: auto; -webkit-overflow-scrolling: touch; }
+      .topbar .nav-tabs { display: none; }
+      .topbar-right .theme-sel,
+      .topbar-right #btn-desktop-alerts,
+      .topbar-right #btn-phone-pair { display: none; }
+      .mobile-bottom-nav {
+        position: fixed;
+        left: 0;
+        right: 0;
+        bottom: 0;
+        z-index: 90;
+        display: grid;
+        grid-template-columns: repeat(5, minmax(0, 1fr));
+        background: var(--surface);
+        border-top: 1px solid var(--border);
+        padding: 4px 4px max(6px, env(safe-area-inset-bottom));
+        box-shadow: 0 -4px 16px rgba(15, 23, 42, 0.08);
+      }
+      .mb-nav-btn {
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        justify-content: center;
+        gap: 2px;
+        border: 0;
+        background: transparent;
+        color: var(--muted);
+        padding: 6px 2px;
+        font-size: 0.67rem;
+        font-weight: 600;
+        cursor: pointer;
+        border-radius: 8px;
+        position: relative;
+      }
+      .mb-nav-btn .mb-ico { font-size: 1.05rem; line-height: 1.1; }
+      .mb-nav-btn.is-active { color: var(--accent); background: var(--accent-soft); }
+      .mb-nav-badge {
+        position: absolute;
+        top: 2px;
+        right: calc(50% - 19px);
+        min-width: 15px;
+        height: 15px;
+        padding: 0 4px;
+        border-radius: 999px;
+        background: var(--accent);
+        color: #fff;
+        font-size: 0.6rem;
+        font-weight: 700;
+        line-height: 15px;
+        font-family: var(--font-mono);
+      }
+      .view-pane { padding-bottom: calc(84px + env(safe-area-inset-bottom)) !important; }
+      .quick-fab {
+        right: 14px;
+        bottom: calc(74px + env(safe-area-inset-bottom));
+        width: 50px;
+        height: 50px;
+      }
+      .focus-minibar {
+        bottom: calc(74px + env(safe-area-inset-bottom));
+        left: 12px;
+        right: 72px;
+        transform: none;
+        justify-content: space-between;
+      }
+      .focus-minibar-title { max-width: 100px; }
+      .toast { bottom: calc(136px + env(safe-area-inset-bottom)) !important; }
+      dialog {
+        max-height: 92dvh;
+        overflow-y: auto;
+        padding: 16px;
+        border-radius: 14px;
+      }
+      .btn, .input, .select, .textarea { min-height: 38px; max-width: 100%; }
+      .btn-xs { min-height: 30px; padding: 4px 8px; }
+      .cat-item-row { padding: 10px; }
+      .pl-todo-actions .btn, .cat-card-head .btn { flex: 1 1 auto; justify-content: center; }
+    }
   </style>
 </head>
 <body>
@@ -3355,6 +4130,7 @@ UNIFIED_APP_PAGE = r"""<!DOCTYPE html>
           <option value="warm">Warm Linen</option>
           <option value="dark">Dark Slate</option>
         </select>
+        <button type="button" class="top-btn" id="btn-phone-pair" onclick="openPhoneModal()" title="Open on mobile via QR code">📱 Phone</button>
         <button type="button" class="top-btn" id="btn-desktop-alerts" onclick="enableDesktopAlerts()">Enable Alerts</button>
         <button type="button" class="top-btn" id="btn-logout" onclick="tsLogout()" hidden title="Sign out of Task Studio">Log out</button>
       </div>
@@ -3645,6 +4421,7 @@ UNIFIED_APP_PAGE = r"""<!DOCTYPE html>
               </span>
             </div>
             <div class="pl-day-sched-actions">
+              <button type="button" class="btn btn-xs btn-primary" onclick="focusOpen()" title="Open Pomodoro Focus Timer">⏱ Focus</button>
               <button type="button" class="btn btn-xs" id="pl-sound-btn" onclick="plToggleSound()">Sound: On</button>
               <button type="button" class="btn btn-xs" onclick="plTestAlert()">Test Chime</button>
               <button type="button" class="btn btn-xs" onclick="plExportCsv()">CSV</button>
@@ -3660,6 +4437,27 @@ UNIFIED_APP_PAGE = r"""<!DOCTYPE html>
           </div>
         </div>
       </div>
+
+      <details class="pl-analytics-strip" id="pl-analytics-details">
+        <summary class="pl-analytics-summary">
+          <span>📊 Focus &amp; Velocity Analytics</span>
+          <span class="pl-analytics-badges">
+            <span class="pill pill-green" id="pl-an-rate-pill">0% done</span>
+            <span class="pill pill-blue" id="pl-an-focus-pill">0m focused today</span>
+            <span class="pill pill-amber" id="pl-an-streak-pill">0d streak</span>
+          </span>
+        </summary>
+        <div class="pl-analytics-body">
+          <div class="pl-stat-box"><strong id="pl-an-rate">0%</strong><span>Completion Rate</span></div>
+          <div class="pl-stat-box"><strong id="pl-an-focus-today">0m</strong><span>Focus Minutes Today</span></div>
+          <div class="pl-stat-box"><strong id="pl-an-streak">0 days</strong><span>Active Streak</span></div>
+          <div class="pl-stat-box"><strong id="pl-an-hrs-week">0.0h</strong><span>Planned Hours (All)</span></div>
+          <div class="pl-chart-box">
+            <div style="font-size:0.71rem; font-weight:700; color:var(--muted); margin-bottom:4px;">Hours by Category</div>
+            <svg id="pl-an-chart" viewBox="0 0 320 96" aria-label="Planned hours by category chart"></svg>
+          </div>
+        </div>
+      </details>
 
       <div id="pl-alerts" class="pl-alerts" aria-live="assertive"></div>
 
@@ -3732,13 +4530,28 @@ UNIFIED_APP_PAGE = r"""<!DOCTYPE html>
                     </select>
                   </div>
                 </div>
-                <div style="display:flex; justify-content:space-between; align-items:center; gap:8px;">
-                  <label style="display:inline-flex; align-items:center; gap:6px; font-size:0.82rem; cursor:pointer;">
-                    <input type="checkbox" id="pl-new-rem" checked /> Enable reminder
-                  </label>
+                <div style="display:flex; justify-content:space-between; align-items:center; gap:8px; flex-wrap:wrap;">
+                  <div style="display:flex; align-items:center; gap:10px; flex-wrap:wrap;">
+                    <label style="display:inline-flex; align-items:center; gap:6px; font-size:0.82rem; cursor:pointer;">
+                      <input type="checkbox" id="pl-new-rem" checked /> Reminder
+                    </label>
+                    <select id="pl-new-repeat" class="select" style="width:auto; padding:3px 7px; font-size:0.78rem;" title="Repeat schedule when completed" aria-label="Recurrence rule">
+                      <option value="none">No repeat</option>
+                      <option value="daily">↻ Daily</option>
+                      <option value="weekdays">↻ Weekdays</option>
+                      <option value="weekly">↻ Weekly</option>
+                    </select>
+                  </div>
                   <button type="submit" class="btn btn-primary btn-sm">+ Add Task</button>
                 </div>
               </form>
+
+              <div class="pl-smart-bar">
+                <strong style="color:var(--text-secondary);">Smart:</strong>
+                <button type="button" class="btn btn-xs btn-primary" onclick="plAutoScheduleBacklog()" title="Auto-pack unscheduled backlog tasks into open 30-min slots on the selected date">⚡ Auto-Plan Backlog</button>
+                <button type="button" class="btn btn-xs" onclick="plRolloverOverdue()" title="Move all overdue tasks into the next open slots today">↪ Roll Over Overdue</button>
+                <button type="button" class="btn btn-xs" onclick="focusOpen()" title="Launch Pomodoro Focus Timer">⏱ Focus Mode</button>
+              </div>
 
               <div style="display:flex; flex-wrap:wrap; gap:6px; align-items:center; justify-content:space-between;">
                 <div class="segmented">
@@ -3915,6 +4728,8 @@ UNIFIED_APP_PAGE = r"""<!DOCTYPE html>
         <div class="cat-kpi k-red"><strong id="cat-kpi-missed">0</strong><span>Missed</span></div>
       </div>
 
+      <div id="cat-alerts-banner" class="cat-alerts-banner" hidden></div>
+
       <div class="panel" style="padding:14px 16px;">
         <div class="pr-toolbar">
           <div>
@@ -3922,9 +4737,19 @@ UNIFIED_APP_PAGE = r"""<!DOCTYPE html>
             <div style="font-size:0.78rem; color:var(--muted);">Stored in dedicated SQLite database (<code>catalysts.db</code>) — isolated from bookmarks &amp; tasks.</div>
           </div>
           <div style="display:flex; flex-wrap:wrap; gap:6px; align-items:center;">
+            <div class="segmented" role="tablist" aria-label="Catalyst view mode">
+              <button type="button" class="seg-btn is-active" id="cat-vm-cards" onclick="catSetViewMode('cards')">Cards</button>
+              <button type="button" class="seg-btn" id="cat-vm-roadmap" onclick="catSetViewMode('roadmap')">Roadmap</button>
+              <button type="button" class="seg-btn" id="cat-vm-matrix" onclick="catSetViewMode('matrix')">Matrix</button>
+            </div>
             <button type="button" class="btn btn-primary btn-sm" onclick="catOpenCompanyModal()">+ Add Company</button>
             <button type="button" class="btn btn-sm" onclick="catDrawMindMap()" title="Generate a Mind Map from the currently visible companies">✦ Draw Mind Map</button>
-            <button type="button" class="btn btn-sm" onclick="catLoad()" title="Reload from catalysts.db">↻ Refresh</button>
+            <button type="button" class="btn btn-sm" onclick="catExport('csv')" title="Download checkpoints as CSV">CSV</button>
+            <button type="button" class="btn btn-sm" onclick="catExport('md')" title="Download portfolio brief as Markdown">Brief .md</button>
+            <button type="button" class="btn btn-sm" onclick="catExport('json')" title="Download full JSON backup">Backup</button>
+            <button type="button" class="btn btn-sm" onclick="document.getElementById('cat-import-file').click()" title="Import companies from a JSON backup">Import</button>
+            <input type="file" id="cat-import-file" accept=".json,application/json" hidden onchange="catImportJson(event)" />
+            <button type="button" class="btn btn-sm" onclick="catLoad()" title="Reload from catalysts.db">↻</button>
           </div>
         </div>
 
@@ -3948,6 +4773,8 @@ UNIFIED_APP_PAGE = r"""<!DOCTYPE html>
         </div>
 
         <div id="cat-list" class="cat-list"></div>
+        <div id="cat-roadmap" class="cat-roadmap-wrap" hidden></div>
+        <div id="cat-matrix" class="cat-matrix-card" hidden></div>
       </div>
     </section>
 
@@ -4473,6 +5300,23 @@ UNIFIED_APP_PAGE = r"""<!DOCTYPE html>
         <label class="field-label" for="cat-co-cap">Capacity &amp; Margin Drivers</label>
         <textarea id="cat-co-cap" class="textarea" rows="3"></textarea>
       </div>
+      <details class="cat-scorecard-box" id="cat-sc-details">
+        <summary class="cat-scorecard-head" style="cursor:pointer;">
+          <span>⚖️ Weighted Thesis Scorecard (auto-computes Score 0–100)</span>
+          <span class="pill pill-blue" id="cat-sc-total">80 / 100</span>
+        </summary>
+        <div style="display:grid; gap:6px; margin-top:6px;">
+          <div class="cat-sc-row"><span>Growth (25%)</span><input id="cat-sc-growth" type="range" min="0" max="100" value="80" oninput="catRecalcScorecard()" /><span class="cat-sc-val" id="cat-sc-growth-v">80</span></div>
+          <div class="cat-sc-row"><span>Margin (20%)</span><input id="cat-sc-margin" type="range" min="0" max="100" value="80" oninput="catRecalcScorecard()" /><span class="cat-sc-val" id="cat-sc-margin-v">80</span></div>
+          <div class="cat-sc-row"><span>Balance Sheet (15%)</span><input id="cat-sc-balance" type="range" min="0" max="100" value="80" oninput="catRecalcScorecard()" /><span class="cat-sc-val" id="cat-sc-balance-v">80</span></div>
+          <div class="cat-sc-row"><span>Execution (25%)</span><input id="cat-sc-exec" type="range" min="0" max="100" value="80" oninput="catRecalcScorecard()" /><span class="cat-sc-val" id="cat-sc-exec-v">80</span></div>
+          <div class="cat-sc-row"><span>Valuation (15%)</span><input id="cat-sc-val" type="range" min="0" max="100" value="80" oninput="catRecalcScorecard()" /><span class="cat-sc-val" id="cat-sc-val-v">80</span></div>
+          <div style="display:flex; justify-content:space-between; align-items:center; gap:8px; margin-top:2px;">
+            <span style="font-size:0.72rem; color:var(--muted);">Moving any slider updates the Score field above.</span>
+            <button type="button" class="btn btn-xs" onclick="catApplyScorecardToScore()">Apply Score</button>
+          </div>
+        </div>
+      </details>
       <div class="modal-actions">
         <button type="button" class="btn" onclick="document.getElementById('cat-company-modal').close()">Cancel</button>
         <button type="submit" class="btn btn-primary">Save Company</button>
@@ -4629,6 +5473,207 @@ UNIFIED_APP_PAGE = r"""<!DOCTYPE html>
       </div>
     </form>
   </dialog>
+
+  <!-- Focus Timer Modal (Pomodoro & Deep Work) -->
+  <dialog id="focus-modal" style="width:min(440px, 94vw);">
+    <div style="display:flex; justify-content:space-between; align-items:center; gap:8px; margin-bottom:6px;">
+      <h2 style="margin:0;">⏱ Focus Timer</h2>
+      <span class="pill pill-green" id="focus-today-pill">0m today</span>
+    </div>
+    <div class="field" style="margin-bottom:8px;">
+      <label class="field-label" for="focus-task-select">Attached Task (optional — auto-logs session)</label>
+      <select id="focus-task-select" class="select" onchange="focusSelectTask(this.value)">
+        <option value="">Free focus session</option>
+      </select>
+    </div>
+    <div class="focus-preset-row">
+      <button type="button" class="qa-chip is-active" id="focus-pre-25" onclick="focusSetPreset(25, 5, 'focus-pre-25')">25/5 Pomodoro</button>
+      <button type="button" class="qa-chip" id="focus-pre-50" onclick="focusSetPreset(50, 10, 'focus-pre-50')">50/10 Deep Work</button>
+      <button type="button" class="qa-chip" id="focus-pre-15" onclick="focusSetPreset(15, 3, 'focus-pre-15')">15m Sprint</button>
+    </div>
+    <div class="focus-ring-wrap">
+      <svg viewBox="0 0 210 210">
+        <circle cx="105" cy="105" r="92" fill="none" stroke="var(--border)" stroke-width="10"></circle>
+        <circle id="focus-ring-prog" cx="105" cy="105" r="92" fill="none" stroke="var(--accent)" stroke-width="10" stroke-linecap="round" stroke-dasharray="578.05" stroke-dashoffset="0"></circle>
+      </svg>
+      <div class="focus-ring-center">
+        <div class="focus-time-big" id="focus-time-display">25:00</div>
+        <div class="focus-phase-lbl" id="focus-phase-label">Focus Phase</div>
+      </div>
+    </div>
+    <div class="focus-controls">
+      <button type="button" class="btn btn-primary" id="focus-toggle-btn" onclick="focusToggle()">▶ Start</button>
+      <button type="button" class="btn" onclick="focusSwitchPhase()">Skip Phase</button>
+      <button type="button" class="btn" onclick="focusReset()">Reset</button>
+      <button type="button" class="btn" onclick="focusCompleteAndLog()">✓ Log &amp; Done</button>
+    </div>
+    <div class="modal-actions" style="justify-content:space-between; align-items:center;">
+      <span style="font-size:0.74rem; color:var(--muted);" id="focus-session-count">0 sessions logged today</span>
+      <button type="button" class="btn" onclick="document.getElementById('focus-modal').close()">Minimize</button>
+    </div>
+  </dialog>
+
+  <!-- Persistent Focus Mini-Bar -->
+  <div id="focus-minibar" class="focus-minibar" hidden>
+    <span id="focus-mini-dot">⏱</span>
+    <span class="focus-minibar-time" id="focus-mini-time">25:00</span>
+    <span class="focus-minibar-title" id="focus-mini-title">Focus</span>
+    <button type="button" class="btn btn-xs" style="padding:3px 8px;" onclick="focusToggle()" id="focus-mini-toggle">Pause</button>
+    <button type="button" class="btn btn-xs btn-primary" style="padding:3px 8px;" onclick="focusOpen()">Open</button>
+  </div>
+
+  <!-- Universal Quick-Capture Modal (Mobile & Desktop shortcut Q) -->
+  <dialog id="quick-add-modal" style="width:min(480px, 94vw);">
+    <div style="display:flex; justify-content:space-between; align-items:center; gap:8px; margin-bottom:10px;">
+      <h2 style="margin:0;">⚡ Quick Capture</h2>
+      <div class="segmented">
+        <button type="button" class="seg-btn is-active" id="qa-tab-task" onclick="qaSwitchTab('task')">Task</button>
+        <button type="button" class="seg-btn" id="qa-tab-cat" onclick="qaSwitchTab('cat')">Catalyst</button>
+      </div>
+    </div>
+
+    <form id="qa-form-task" onsubmit="qaSaveTask(event)" style="display:grid; gap:10px;">
+      <div class="field">
+        <label class="field-label" for="qa-task-title">Task Title *</label>
+        <input id="qa-task-title" class="input" required placeholder="What needs to get done?" />
+      </div>
+      <div class="field">
+        <label class="field-label">Duration</label>
+        <div class="qa-chip-row">
+          <button type="button" class="qa-chip is-active" data-slots="1" onclick="qaPickSlots(1)">30m</button>
+          <button type="button" class="qa-chip" data-slots="2" onclick="qaPickSlots(2)">1h</button>
+          <button type="button" class="qa-chip" data-slots="3" onclick="qaPickSlots(3)">1.5h</button>
+          <button type="button" class="qa-chip" data-slots="4" onclick="qaPickSlots(4)">2h</button>
+          <button type="button" class="qa-chip" data-slots="6" onclick="qaPickSlots(6)">3h</button>
+        </div>
+        <input type="hidden" id="qa-task-slots" value="1" />
+      </div>
+      <div class="row-2">
+        <div class="field">
+          <label class="field-label" for="qa-task-prio">Priority</label>
+          <select id="qa-task-prio" class="select">
+            <option value="high">High</option>
+            <option value="normal" selected>Normal</option>
+            <option value="low">Low</option>
+          </select>
+        </div>
+        <div class="field">
+          <label class="field-label" for="qa-task-sched">Schedule</label>
+          <select id="qa-task-sched" class="select">
+            <option value="auto-today" selected>Next open slot today</option>
+            <option value="backlog">Unscheduled backlog</option>
+          </select>
+        </div>
+      </div>
+      <div class="modal-actions" style="margin-top:4px;">
+        <button type="button" class="btn" onclick="document.getElementById('quick-add-modal').close()">Cancel</button>
+        <button type="submit" class="btn btn-primary">+ Save Task</button>
+      </div>
+    </form>
+
+    <form id="qa-form-cat" hidden onsubmit="qaSaveCatalyst(event)" style="display:grid; gap:10px;">
+      <div class="field">
+        <label class="field-label" for="qa-cat-company">Company *</label>
+        <select id="qa-cat-company" class="select" required></select>
+      </div>
+      <div class="row-2">
+        <div class="field">
+          <label class="field-label" for="qa-cat-kind">Entry Type</label>
+          <select id="qa-cat-kind" class="select" onchange="qaToggleCatKind()">
+            <option value="update" selected>Quarterly Update</option>
+            <option value="item">Verification Checkpoint</option>
+          </select>
+        </div>
+        <div class="field">
+          <label class="field-label" for="qa-cat-qtr">Quarter</label>
+          <input id="qa-cat-qtr" class="input" value="Q3 FY27" placeholder="e.g., Q3 FY27" />
+        </div>
+      </div>
+      <div class="field" id="qa-cat-verdict-wrap">
+        <label class="field-label" for="qa-cat-verdict">Verdict</label>
+        <select id="qa-cat-verdict" class="select">
+          <option value="Bullish">Bullish</option>
+          <option value="On Track" selected>On Track</option>
+          <option value="Mixed">Mixed</option>
+          <option value="Red Flag">Red Flag</option>
+        </select>
+      </div>
+      <div class="field">
+        <label class="field-label" for="qa-cat-text" id="qa-cat-text-lbl">Update Summary *</label>
+        <textarea id="qa-cat-text" class="textarea" rows="3" required placeholder="Quick concall takeaway, metric hit, or new checkpoint…"></textarea>
+      </div>
+      <div class="modal-actions" style="margin-top:4px;">
+        <button type="button" class="btn" onclick="document.getElementById('quick-add-modal').close()">Cancel</button>
+        <button type="submit" class="btn btn-primary">+ Save Entry</button>
+      </div>
+    </form>
+  </dialog>
+
+  <!-- Open on Phone / Mobile QR Pairing Modal -->
+  <dialog id="phone-pair-modal" style="width:min(440px, 94vw);">
+    <h2 style="margin-bottom:6px;">📱 Open on Mobile</h2>
+    <p style="font-size:0.82rem; color:var(--muted); margin:0 0 12px;">
+      Scan this QR code with your phone camera (on the same Wi-Fi/LAN) to open Task Studio &amp; Catalyst Manager immediately.
+    </p>
+    <div class="qr-box">
+      <img id="phone-qr-img" src="/api/qr.svg" alt="QR code to open Task Studio on mobile" />
+    </div>
+    <div style="display:flex; gap:6px; margin-top:12px; align-items:center;">
+      <input id="phone-share-url" class="input" readonly style="font-family:var(--font-mono); font-size:0.8rem;" />
+      <button type="button" class="btn btn-primary btn-sm" onclick="copyText(document.getElementById('phone-share-url').value, 'Mobile URL copied!')">Copy</button>
+    </div>
+    <div style="margin-top:12px; padding:10px 12px; background:var(--surface-alt); border:1px solid var(--border-subtle); border-radius:8px; font-size:0.78rem; line-height:1.45;">
+      <strong>Install as Phone App (PWA):</strong><br />
+      • <strong>Android (Chrome):</strong> Tap <code>⋮</code> → <em>Add to Home screen</em> / <em>Install app</em><br />
+      • <strong>iPhone (Safari):</strong> Tap <code>Share ↑</code> → <em>Add to Home Screen</em><br />
+      <span style="color:var(--muted);">Shortcuts jump straight to Tasks, Catalysts, Mind Map, or Quick Add.</span>
+    </div>
+    <div class="modal-actions">
+      <button type="button" class="btn" onclick="document.getElementById('phone-pair-modal').close()">Done</button>
+    </div>
+  </dialog>
+
+  <!-- Universal Quick-Add Floating Action Button -->
+  <button type="button" class="quick-fab" id="quick-fab" onclick="qaOpen()" title="Quick Add Task or Catalyst (Q)" aria-label="Quick Add">+</button>
+
+  <!-- Fixed Mobile Bottom Navigation Bar (<=768px) -->
+  <nav class="mobile-bottom-nav" id="mobile-bottom-nav" aria-label="Mobile navigation">
+    <button type="button" class="mb-nav-btn" data-mview="planner" onclick="switchView('planner')">
+      <span class="mb-ico">🗓</span><span>Tasks</span><span class="mb-nav-badge" id="mb-pl-badge" hidden>0</span>
+    </button>
+    <button type="button" class="mb-nav-btn" data-mview="catalysts" onclick="switchView('catalysts')">
+      <span class="mb-ico">📈</span><span>Catalysts</span><span class="mb-nav-badge" id="mb-cat-badge" hidden>0</span>
+    </button>
+    <button type="button" class="mb-nav-btn" data-mview="mindmap" onclick="switchView('mindmap')">
+      <span class="mb-ico">🧠</span><span>Mind Map</span>
+    </button>
+    <button type="button" class="mb-nav-btn" data-mview="batches" onclick="switchView('batches')">
+      <span class="mb-ico">⏱</span><span>Batches</span>
+    </button>
+    <button type="button" class="mb-nav-btn" data-mview="more" onclick="toggleMobileMore(true)">
+      <span class="mb-ico">⋯</span><span>More</span>
+    </button>
+  </nav>
+
+  <!-- Mobile More Drawer Sheet -->
+  <div id="mobile-more-sheet" class="mobile-more-sheet" hidden onclick="if(event.target===this) toggleMobileMore(false)">
+    <div class="mobile-more-card">
+      <div style="display:flex; justify-content:space-between; align-items:center;">
+        <strong>More Sections &amp; Tools</strong>
+        <button type="button" class="btn btn-xs" onclick="toggleMobileMore(false)">Close</button>
+      </div>
+      <div class="mobile-more-grid">
+        <button type="button" class="mobile-more-item" onclick="toggleMobileMore(false); switchView('diagrams');">◇ Diagrams</button>
+        <button type="button" class="mobile-more-item" onclick="toggleMobileMore(false); switchView('prompts');">✦ Prompts</button>
+        <button type="button" class="mobile-more-item" onclick="toggleMobileMore(false); switchView('bookmarks');">🔖 Bookmarks</button>
+        <button type="button" class="mobile-more-item" onclick="toggleMobileMore(false); focusOpen();">⏱ Focus Timer</button>
+        <button type="button" class="mobile-more-item" onclick="toggleMobileMore(false); openPhoneModal();">📱 Phone QR</button>
+        <button type="button" class="mobile-more-item" onclick="toggleMobileMore(false); enableDesktopAlerts();">🔔 Alerts</button>
+        <button type="button" class="mobile-more-item" onclick="toggleMobileMore(false); syncNow();">↻ Sync Now</button>
+        <button type="button" class="mobile-more-item" onclick="cycleThemeMobile()">🎨 Theme</button>
+      </div>
+    </div>
+  </div>
 
   <div id="toast" class="toast"></div>
   <div id="files-backdrop" class="files-backdrop" onclick="fsCloseDrawer()"></div>
@@ -5044,6 +6089,10 @@ UNIFIED_APP_PAGE = r"""<!DOCTYPE html>
         document.querySelectorAll('.nav-tab').forEach(btn => {
           btn.classList.toggle('is-active', btn.dataset.view === view);
         });
+        document.querySelectorAll('.mb-nav-btn').forEach(btn => {
+          const mv = btn.dataset.mview;
+          btn.classList.toggle('is-active', mv === view || (mv === 'more' && ['diagrams', 'prompts', 'bookmarks'].includes(view)));
+        });
         if (location.hash !== `#${view}`) history.replaceState(null, '', `#${view}`);
         if (view === 'mindmap') { mmRenderAll(); fsRenderPanels(); }
         if (view === 'diagrams') { dgRenderAll(); fsRenderPanels(); }
@@ -5057,15 +6106,21 @@ UNIFIED_APP_PAGE = r"""<!DOCTYPE html>
 
       function updateNavCounts() {
         const mmTasks = Object.values(ws.map.nodes).filter(n => n.kind === 'todo' && !n.done).length;
+        const plOpen = ws.planner.todos.filter(t => !t.done).length;
+        const catCntVal = (catData || []).length;
         document.getElementById('nav-mm-count').textContent = String(mmTasks);
         document.getElementById('nav-dg-count').textContent = String(ws.diagram.nodes.length);
-        document.getElementById('nav-pl-count').textContent = String(ws.planner.todos.filter(t => !t.done).length);
+        document.getElementById('nav-pl-count').textContent = String(plOpen);
         document.getElementById('nav-bt-count').textContent = String((ws.batches || []).length);
         const prCnt = document.getElementById('nav-pr-count');
         if (prCnt) prCnt.textContent = String((ws.prompts || []).length);
         const catCnt = document.getElementById('nav-cat-count');
-        if (catCnt) catCnt.textContent = String((catData || []).length);
+        if (catCnt) catCnt.textContent = String(catCntVal);
         document.getElementById('nav-bm-count').textContent = String(bookmarks.length);
+        const mbPl = document.getElementById('mb-pl-badge');
+        if (mbPl) { mbPl.textContent = String(plOpen); mbPl.hidden = plOpen === 0; }
+        const mbCat = document.getElementById('mb-cat-badge');
+        if (mbCat) { mbCat.textContent = String(catCntVal); mbCat.hidden = catCntVal === 0; }
       }
 
       window.enableDesktopAlerts = function () {
@@ -7307,11 +8362,13 @@ UNIFIED_APP_PAGE = r"""<!DOCTYPE html>
           showToast(`Cannot fit ${formatDuration(slotsCount)} at ${slotTime(startSlot)} (runs past midnight).`);
           return;
         }
+        const repeatRule = document.getElementById('pl-new-repeat')?.value || 'none';
         ws.planner.todos.unshift({
           id: uid('td'), title,
           priority: document.getElementById('pl-new-prio').value,
           category: document.getElementById('pl-new-cat').value,
           slotsCount, done: false,
+          repeat: repeatRule,
           scheduledDate: startSlot !== null ? ws.planner.selectedDate : null,
           scheduledStartSlot: startSlot,
           dueDate: ws.planner.selectedDate,
@@ -7320,9 +8377,24 @@ UNIFIED_APP_PAGE = r"""<!DOCTYPE html>
         });
         document.getElementById('pl-new-title').value = '';
         document.getElementById('pl-new-slot').value = '';
+        const repEl = document.getElementById('pl-new-repeat');
+        if (repEl) repEl.value = 'none';
         plRenderAll(); saveWs();
-        showToast(`Added "${title}" (${formatDuration(slotsCount)})`);
+        showToast(`Added "${title}" (${formatDuration(slotsCount)})${repeatRule !== 'none' ? ' · ↻ ' + repeatRule : ''}`);
       };
+      function plNextRecurDate(baseDateStr, rule) {
+        const base = baseDateStr || todayStr();
+        const [y, m, d] = String(base).split('-').map(Number);
+        const dt = new Date(y, (m || 1) - 1, d || 1);
+        if (rule === 'weekly') { dt.setDate(dt.getDate() + 7); }
+        else if (rule === 'weekdays') {
+          dt.setDate(dt.getDate() + 1);
+          while (dt.getDay() === 0 || dt.getDay() === 6) dt.setDate(dt.getDate() + 1);
+        } else {
+          dt.setDate(dt.getDate() + 1);
+        }
+        return `${dt.getFullYear()}-${String(dt.getMonth() + 1).padStart(2, '0')}-${String(dt.getDate()).padStart(2, '0')}`;
+      }
       function isTaskOverdue(t) {
         if (!t || t.done || !t.scheduledDate) return false;
         const today = todayStr();
@@ -7347,14 +8419,36 @@ UNIFIED_APP_PAGE = r"""<!DOCTYPE html>
       window.plToggleDone = function (id) {
         const t = plFindTodo(id); if (!t) return;
         t.done = !t.done;
+        t.completedAt = t.done ? todayStr() : null;
         let synced = false;
         if (t.sourceNodeId && ws.map.nodes[t.sourceNodeId]) {
           ws.map.nodes[t.sourceNodeId].kind = 'todo';
           ws.map.nodes[t.sourceNodeId].done = t.done;
           synced = true;
         }
+        let spawnedDate = '';
+        if (t.done && t.repeat && t.repeat !== 'none' && !t._repeatSpawned) {
+          const nxtDate = plNextRecurDate(t.scheduledDate || todayStr(), t.repeat);
+          t._repeatSpawned = true;
+          ws.planner.todos.unshift({
+            id: uid('td'),
+            title: t.title,
+            priority: t.priority || 'normal',
+            category: t.category || 'deep-work',
+            slotsCount: t.slotsCount || 1,
+            done: false,
+            repeat: t.repeat,
+            scheduledDate: nxtDate,
+            scheduledStartSlot: t.scheduledStartSlot !== undefined ? t.scheduledStartSlot : null,
+            dueDate: nxtDate,
+            reminder: t.reminder ? { enabled: !!t.reminder.enabled, leadMinutes: t.reminder.leadMinutes || 10, firedKey: null } : { enabled: false, leadMinutes: 10, firedKey: null },
+            createdAt: Date.now()
+          });
+          spawnedDate = nxtDate;
+        }
         plRenderAll(); saveWs();
-        if (synced) showToast(t.done ? 'Task completed (synced with Mind Map)' : 'Task reopened (synced with Mind Map)');
+        if (spawnedDate) showToast(`Done! Next occurrence scheduled for ${shortDateLabel(spawnedDate)}`);
+        else if (synced) showToast(t.done ? 'Task completed (synced with Mind Map)' : 'Task reopened (synced with Mind Map)');
       };
       window.plDeleteTodo = function (id) {
         ws.planner.todos = ws.planner.todos.filter(t => t.id !== id);
@@ -7530,6 +8624,8 @@ UNIFIED_APP_PAGE = r"""<!DOCTYPE html>
         t.priority = document.getElementById(`pl-ed-prio-${id}`).value;
         const catEl = document.getElementById(`pl-ed-cat-${id}`);
         if (catEl) t.category = catEl.value;
+        const repEl = document.getElementById(`pl-ed-repeat-${id}`);
+        if (repEl) t.repeat = repEl.value;
         t.reminder.leadMinutes = Number(document.getElementById(`pl-ed-lead-${id}`).value);
         if (t.sourceNodeId && ws.map.nodes[t.sourceNodeId]) {
           ws.map.nodes[t.sourceNodeId].title = t.title;
@@ -7605,11 +8701,13 @@ UNIFIED_APP_PAGE = r"""<!DOCTYPE html>
                 ${t.priority === 'high' ? `<span class="pill pill-red">High</span>` : (t.priority === 'low' ? `<span class="pill">Low</span>` : '')}
                 ${t.category ? `<span class="pill">${esc(catLabels[t.category] || t.category)}</span>` : ''}
                 ${t.sourceNodeId ? `<span class="pill pill-purple">MindMap</span>` : ''}
+                ${(t.repeat && t.repeat !== 'none') ? `<span class="pill pill-teal">↻ ${esc(t.repeat)}</span>` : ''}
                 ${(t.logs && t.logs.length) ? `<span class="pill pill-amber">${t.logs.length} log${t.logs.length > 1 ? 's' : ''}</span>` : ''}
               </div>
               ${(t.logs && t.logs.length) ? `<div class="pl-todo-latest" title="${esc(t.logs[0].doneNotes)}${t.logs[0].nextAction ? ' | Next: ' + esc(t.logs[0].nextAction) : ''}"><strong>Last:</strong> ${esc(t.logs[0].doneNotes).slice(0, 75)}${t.logs[0].doneNotes.length > 75 ? '…' : ''}${t.logs[0].nextAction ? ` · <strong>Next:</strong> ${esc(t.logs[0].nextAction)}` : ''}</div>` : ''}
               <div class="pl-todo-actions">
                 <button type="button" class="btn btn-xs btn-primary" onclick="plStartPick('${t.id}')">${plPickTodoId === t.id ? 'Picking…' : (t.scheduledDate ? 'Move' : 'Schedule')}</button>
+                <button type="button" class="btn btn-xs" onclick="focusOpen('${t.id}')" title="Start Pomodoro Focus timer for this task">⏱ Focus</button>
                 <button type="button" class="btn btn-xs" onclick="plOpenLogModal('${t.id}')">Log${(t.logs && t.logs.length) ? ` (${t.logs.length})` : ''}</button>
                 ${t.scheduledDate ? `<button type="button" class="btn btn-xs" onclick="plExportTaskIcs('${t.id}')" title="Download .ics for Google Calendar">.ics</button>` : ''}
                 ${t.scheduledDate ? `<button type="button" class="btn btn-xs" onclick="plUnschedule('${t.id}')" title="Remove from slot">Unsched</button>` : ''}
@@ -7644,9 +8742,15 @@ UNIFIED_APP_PAGE = r"""<!DOCTYPE html>
                       <option value="personal"${t.category === 'personal' ? ' selected' : ''}>Personal</option>
                     </select>
                   </div>
-                  <div class="field">
+                  <div class="row-2">
                     <select id="pl-ed-lead-${t.id}" class="select">
                       ${[0,5,10,15,30].map(m => `<option value="${m}"${(t.reminder?.leadMinutes || 0) === m ? ' selected' : ''}>${m ? m + 'm before' : 'At start'}</option>`).join('')}
+                    </select>
+                    <select id="pl-ed-repeat-${t.id}" class="select" aria-label="Recurrence rule">
+                      <option value="none"${(!t.repeat || t.repeat === 'none') ? ' selected' : ''}>No repeat</option>
+                      <option value="daily"${t.repeat === 'daily' ? ' selected' : ''}>↻ Daily</option>
+                      <option value="weekdays"${t.repeat === 'weekdays' ? ' selected' : ''}>↻ Weekdays</option>
+                      <option value="weekly"${t.repeat === 'weekly' ? ' selected' : ''}>↻ Weekly</option>
                     </select>
                   </div>
                   <button type="button" class="btn btn-primary btn-xs" onclick="plSaveEditTodo('${t.id}')">Save</button>
@@ -7664,7 +8768,10 @@ UNIFIED_APP_PAGE = r"""<!DOCTYPE html>
             html += overdueItems.map(renderTodoCard).join('');
           } else {
             html += `<div class="pl-overdue-group">
-              <div class="pl-overdue-group-head"><span>Overdue (${overdueItems.length})</span><span>Past scheduled time</span></div>
+              <div class="pl-overdue-group-head">
+                <span>Overdue (${overdueItems.length})</span>
+                <button type="button" class="btn btn-xs" style="background:var(--surface);" onclick="plRolloverOverdue()">↪ Roll Over to Today</button>
+              </div>
               <div class="pl-overdue-group-body">${overdueItems.map(renderTodoCard).join('')}</div>
             </div>`;
           }
@@ -7812,12 +8919,343 @@ UNIFIED_APP_PAGE = r"""<!DOCTYPE html>
         document.getElementById('pl-kpi-blocked-sub').textContent = `${busy} of 48 slots reserved`;
         document.getElementById('pl-kpi-rems').textContent = `${ws.planner.todos.filter(t => !t.done && t.scheduledDate === ws.planner.selectedDate && t.reminder?.enabled).length} armed`;
         plRenderDaySchedule();
+        plRenderAnalytics();
 
         plRenderAlerts();
         plRenderTodos();
         plRenderSlots();
         if (ws.planner.leftTab === 'rems') plRenderRemQueue();
         updateNavCounts();
+      }
+
+      // -------------------------------------------------------------------
+      // Task Manager Feature 1: Focus Mode Timer (Pomodoro & Deep Work)
+      // -------------------------------------------------------------------
+      let focusState = {
+        focusMins: 25,
+        breakMins: 5,
+        phase: 'focus',
+        remainingSec: 25 * 60,
+        totalSec: 25 * 60,
+        running: false,
+        taskId: '',
+        timerId: null,
+        startedAt: null,
+      };
+      function focusEnsureSessions() {
+        if (!Array.isArray(ws.planner.focusSessions)) ws.planner.focusSessions = [];
+        return ws.planner.focusSessions;
+      }
+      function focusTodayMinutes() {
+        const today = todayStr();
+        return focusEnsureSessions()
+          .filter(s => s.date === today)
+          .reduce((acc, s) => acc + Number(s.minutes || 0), 0);
+      }
+      function focusTodayCount() {
+        const today = todayStr();
+        return focusEnsureSessions().filter(s => s.date === today).length;
+      }
+      function focusFmt(sec) {
+        const s = Math.max(0, Math.round(sec));
+        return `${String(Math.floor(s / 60)).padStart(2, '0')}:${String(s % 60).padStart(2, '0')}`;
+      }
+      function focusUpdateUI() {
+        const disp = focusFmt(focusState.remainingSec);
+        const elTime = document.getElementById('focus-time-display');
+        const elPhase = document.getElementById('focus-phase-label');
+        const elRing = document.getElementById('focus-ring-prog');
+        const elBtn = document.getElementById('focus-toggle-btn');
+        const elMini = document.getElementById('focus-minibar');
+        const elMiniTime = document.getElementById('focus-mini-time');
+        const elMiniTitle = document.getElementById('focus-mini-title');
+        const elMiniToggle = document.getElementById('focus-mini-toggle');
+        const elTodayPill = document.getElementById('focus-today-pill');
+        const elCount = document.getElementById('focus-session-count');
+        const t = focusState.taskId ? plFindTodo(focusState.taskId) : null;
+
+        if (elTime) elTime.textContent = disp;
+        if (elPhase) elPhase.textContent = focusState.phase === 'focus' ? 'Focus Phase' : 'Break Phase';
+        if (elRing) {
+          const circ = 578.05;
+          const pct = focusState.totalSec > 0 ? focusState.remainingSec / focusState.totalSec : 1;
+          elRing.setAttribute('stroke-dashoffset', String(circ * (1 - pct)));
+          elRing.setAttribute('stroke', focusState.phase === 'focus' ? 'var(--accent)' : 'var(--green)');
+        }
+        if (elBtn) elBtn.textContent = focusState.running ? '⏸ Pause' : '▶ Start';
+        if (elTodayPill) elTodayPill.textContent = `${focusTodayMinutes()}m today`;
+        if (elCount) elCount.textContent = `${focusTodayCount()} session(s) logged today`;
+        if (elMini) {
+          const modalOpen = !!document.getElementById('focus-modal')?.open;
+          elMini.hidden = modalOpen || (!focusState.running && focusState.remainingSec === focusState.totalSec);
+        }
+        if (elMiniTime) elMiniTime.textContent = disp;
+        if (elMiniTitle) elMiniTitle.textContent = t ? t.title : (focusState.phase === 'focus' ? 'Focus' : 'Break');
+        if (elMiniToggle) elMiniToggle.textContent = focusState.running ? 'Pause' : 'Resume';
+      }
+      function focusLogSession(minutes, markDone = false) {
+        const mins = Math.max(1, Math.round(minutes));
+        const today = todayStr();
+        const t = focusState.taskId ? plFindTodo(focusState.taskId) : null;
+        focusEnsureSessions().unshift({
+          id: uid('fs'),
+          date: today,
+          minutes: mins,
+          taskId: t ? t.id : '',
+          taskTitle: t ? t.title : 'Free focus',
+          createdAt: Date.now(),
+        });
+        if (t) {
+          if (!Array.isArray(t.logs)) t.logs = [];
+          const now = new Date();
+          const hhmm = `${String(now.getHours()).padStart(2, '0')}:${String(now.getMinutes()).padStart(2, '0')}`;
+          t.logs.unshift({
+            id: uid('lg'),
+            date: today,
+            time: hhmm,
+            slotRange: t.scheduledDate ? slotRange(t.scheduledStartSlot, t.slotsCount || 1) : '',
+            doneNotes: `⏱ Completed ${mins}m focus session`,
+            nextAction: '',
+            nextDate: '',
+            nextSlot: null,
+            rescheduledTo: '',
+            createdAt: Date.now(),
+          });
+          if (markDone && !t.done) {
+            plToggleDone(t.id);
+          }
+        }
+        saveWs();
+        plRenderAnalytics();
+        plRenderTodos();
+        focusUpdateUI();
+      }
+      window.focusOpen = function (taskId) {
+        const sel = document.getElementById('focus-task-select');
+        if (sel) {
+          const openTodos = ws.planner.todos.filter(x => !x.done);
+          sel.innerHTML = `<option value="">Free focus session</option>` +
+            openTodos.map(x => `<option value="${esc(x.id)}">${esc(x.title)} (${formatDuration(x.slotsCount || 1)})</option>`).join('');
+          if (taskId) focusState.taskId = taskId;
+          sel.value = openTodos.some(x => x.id === focusState.taskId) ? focusState.taskId : '';
+          focusState.taskId = sel.value;
+        }
+        document.getElementById('focus-modal')?.showModal();
+        focusUpdateUI();
+      };
+      document.getElementById('focus-modal')?.addEventListener('close', focusUpdateUI);
+      window.focusSelectTask = function (id) { focusState.taskId = id || ''; focusUpdateUI(); };
+      window.focusSetPreset = function (fMins, bMins, activeId) {
+        if (focusState.running) { clearInterval(focusState.timerId); focusState.running = false; }
+        focusState.focusMins = fMins;
+        focusState.breakMins = bMins;
+        focusState.phase = 'focus';
+        focusState.totalSec = fMins * 60;
+        focusState.remainingSec = fMins * 60;
+        ['focus-pre-25', 'focus-pre-50', 'focus-pre-15'].forEach(id => {
+          document.getElementById(id)?.classList.toggle('is-active', id === activeId);
+        });
+        focusUpdateUI();
+      };
+      window.focusToggle = function () {
+        if (focusState.running) {
+          clearInterval(focusState.timerId);
+          focusState.running = false;
+          focusUpdateUI();
+          return;
+        }
+        focusState.running = true;
+        focusState.timerId = setInterval(() => {
+          focusState.remainingSec = Math.max(0, focusState.remainingSec - 1);
+          if (focusState.remainingSec <= 0) {
+            clearInterval(focusState.timerId);
+            focusState.running = false;
+            plPlayChime();
+            if (focusState.phase === 'focus') {
+              focusLogSession(focusState.focusMins, false);
+              showToast(`Focus session complete! Logged ${focusState.focusMins}m. Time for a ${focusState.breakMins}m break.`);
+              focusState.phase = 'break';
+              focusState.totalSec = focusState.breakMins * 60;
+              focusState.remainingSec = focusState.breakMins * 60;
+            } else {
+              showToast('Break complete! Ready for the next focus block.');
+              focusState.phase = 'focus';
+              focusState.totalSec = focusState.focusMins * 60;
+              focusState.remainingSec = focusState.focusMins * 60;
+            }
+          }
+          focusUpdateUI();
+        }, 1000);
+        focusUpdateUI();
+      };
+      window.focusSwitchPhase = function () {
+        if (focusState.running) { clearInterval(focusState.timerId); focusState.running = false; }
+        focusState.phase = focusState.phase === 'focus' ? 'break' : 'focus';
+        const mins = focusState.phase === 'focus' ? focusState.focusMins : focusState.breakMins;
+        focusState.totalSec = mins * 60;
+        focusState.remainingSec = mins * 60;
+        focusUpdateUI();
+      };
+      window.focusReset = function () {
+        if (focusState.running) { clearInterval(focusState.timerId); focusState.running = false; }
+        const mins = focusState.phase === 'focus' ? focusState.focusMins : focusState.breakMins;
+        focusState.totalSec = mins * 60;
+        focusState.remainingSec = mins * 60;
+        focusUpdateUI();
+      };
+      window.focusCompleteAndLog = function () {
+        if (focusState.running) { clearInterval(focusState.timerId); focusState.running = false; }
+        const elapsed = Math.max(1, Math.round((focusState.totalSec - focusState.remainingSec) / 60));
+        const minsToLog = elapsed >= 2 ? elapsed : focusState.focusMins;
+        focusLogSession(minsToLog, !!focusState.taskId);
+        focusState.phase = 'focus';
+        focusState.totalSec = focusState.focusMins * 60;
+        focusState.remainingSec = focusState.focusMins * 60;
+        focusUpdateUI();
+        showToast(`Logged ${minsToLog}m focus session${focusState.taskId ? ' & marked task done!' : '!'}`);
+      };
+
+      // -------------------------------------------------------------------
+      // Task Manager Feature 2: Smart Auto-Scheduler & Rollover Overdue
+      // -------------------------------------------------------------------
+      function plFindNextOpenSlot(dateStr, spanSlots, startFromSlot) {
+        const start = Math.max(0, Math.min(47, startFromSlot));
+        for (let s = start; s <= 48 - spanSlots; s++) {
+          let free = true;
+          for (let i = s; i < s + spanSlots; i++) {
+            if (ws.planner.blocks[`${dateStr}|${i}`] || plTodoAt(dateStr, i)) {
+              free = false;
+              break;
+            }
+          }
+          if (free) return s;
+        }
+        return null;
+      }
+      window.plAutoScheduleBacklog = function () {
+        const dateStr = ws.planner.selectedDate || todayStr();
+        const prioRank = { high: 0, normal: 1, low: 2 };
+        const backlog = ws.planner.todos
+          .filter(t => !t.done && !t.scheduledDate)
+          .sort((a, b) => (prioRank[a.priority] ?? 1) - (prioRank[b.priority] ?? 1) || (a.createdAt || 0) - (b.createdAt || 0));
+        if (!backlog.length) {
+          showToast('No unscheduled backlog tasks to auto-plan.');
+          return;
+        }
+        const minSlot = dateStr === todayStr() ? Math.max(16, currentSlotIdx() + 1) : 18;
+        let placed = 0;
+        let cursor = minSlot;
+        for (const t of backlog) {
+          const span = Math.max(1, Number(t.slotsCount || 1));
+          const slot = plFindNextOpenSlot(dateStr, span, cursor);
+          if (slot === null) break;
+          t.scheduledDate = dateStr;
+          t.scheduledStartSlot = slot;
+          if (t.reminder) t.reminder.firedKey = null;
+          cursor = slot + span;
+          placed++;
+        }
+        if (placed > 0) {
+          plRenderAll();
+          saveWs();
+          showToast(`Auto-planned ${placed} task(s) into open slots on ${shortDateLabel(dateStr)}!`);
+        } else {
+          showToast(`No open slots remaining on ${shortDateLabel(dateStr)}.`);
+        }
+      };
+      window.plRolloverOverdue = function () {
+        const today = todayStr();
+        const overdue = ws.planner.todos.filter(t => isTaskOverdue(t));
+        if (!overdue.length) {
+          showToast('No overdue tasks to roll over.');
+          return;
+        }
+        let cursor = Math.min(46, Math.max(16, currentSlotIdx() + 1));
+        let moved = 0;
+        for (const t of overdue) {
+          const span = Math.max(1, Number(t.slotsCount || 1));
+          let slot = plFindNextOpenSlot(today, span, cursor);
+          if (slot === null) slot = plFindNextOpenSlot(today, span, 12);
+          if (slot === null) {
+            t.scheduledDate = null;
+            t.scheduledStartSlot = null;
+          } else {
+            t.scheduledDate = today;
+            t.scheduledStartSlot = slot;
+            if (t.reminder) t.reminder.firedKey = null;
+            cursor = slot + span;
+          }
+          moved++;
+        }
+        ws.planner.selectedDate = today;
+        plRenderAll();
+        saveWs();
+        showToast(`Rolled over ${moved} overdue task(s) to today!`);
+      };
+
+      // -------------------------------------------------------------------
+      // Task Manager Feature 1b: Focus & Velocity Analytics (Pure SVG)
+      // -------------------------------------------------------------------
+      function plComputeStreakDays() {
+        const activeDates = new Set();
+        for (const t of (ws.planner.todos || [])) {
+          if (t.done && t.completedAt) activeDates.add(t.completedAt);
+          if (t.done && t.scheduledDate) activeDates.add(t.scheduledDate);
+        }
+        for (const s of focusEnsureSessions()) {
+          if (s.date) activeDates.add(s.date);
+        }
+        let streak = 0;
+        const d = new Date();
+        for (let i = 0; i < 365; i++) {
+          const ds = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+          if (activeDates.has(ds)) { streak++; d.setDate(d.getDate() - 1); }
+          else if (i === 0) { d.setDate(d.getDate() - 1); }
+          else break;
+        }
+        return streak;
+      }
+      function plRenderAnalytics() {
+        const todos = ws.planner.todos || [];
+        const total = todos.length;
+        const done = todos.filter(t => t.done).length;
+        const rate = total ? Math.round((done / total) * 100) : 0;
+        const focusToday = focusTodayMinutes();
+        const streak = plComputeStreakDays();
+        const totalHrs = todos.reduce((acc, t) => acc + (Number(t.slotsCount || 1) * 0.5), 0);
+
+        const setTxt = (id, v) => { const el = document.getElementById(id); if (el) el.textContent = v; };
+        setTxt('pl-an-rate-pill', `${rate}% done`);
+        setTxt('pl-an-focus-pill', `${focusToday}m focused today`);
+        setTxt('pl-an-streak-pill', `${streak}d streak`);
+        setTxt('pl-an-rate', `${rate}%`);
+        setTxt('pl-an-focus-today', `${focusToday}m`);
+        setTxt('pl-an-streak', `${streak} day${streak === 1 ? '' : 's'}`);
+        setTxt('pl-an-hrs-week', `${totalHrs.toFixed(1)}h`);
+
+        const chart = document.getElementById('pl-an-chart');
+        if (!chart) return;
+        const cats = [
+          { key: 'deep-work', label: 'Deep Work', color: '#2563eb' },
+          { key: 'meeting', label: 'Meeting', color: '#d97706' },
+          { key: 'admin', label: 'Admin', color: '#64748b' },
+          { key: 'personal', label: 'Personal', color: '#16a34a' },
+        ];
+        const hrs = cats.map(c => ({
+          ...c,
+          h: todos.filter(t => (t.category || 'deep-work') === c.key).reduce((a, t) => a + Number(t.slotsCount || 1) * 0.5, 0),
+        }));
+        const maxH = Math.max(1, ...hrs.map(x => x.h));
+        chart.innerHTML = hrs.map((c, idx) => {
+          const y = 8 + idx * 22;
+          const bw = Math.max(2, Math.round((c.h / maxH) * 185));
+          return `
+            <text x="0" y="${y + 12}" fill="var(--muted)" font-size="11" font-weight="600">${c.label}</text>
+            <rect x="74" y="${y}" width="185" height="14" rx="4" fill="var(--border-subtle)"></rect>
+            <rect x="74" y="${y}" width="${bw}" height="14" rx="4" fill="${c.color}"></rect>
+            <text x="268" y="${y + 12}" fill="var(--text)" font-size="11" font-family="var(--font-mono)" font-weight="700">${c.h.toFixed(1)}h</text>
+          `;
+        }).join('');
       }
       function plRenderDaySchedule() {
         const box = document.getElementById('pl-day-cards');
@@ -9095,6 +10533,42 @@ UNIFIED_APP_PAGE = r"""<!DOCTYPE html>
         } catch (_) {}
       };
 
+      const CAT_SC_WEIGHTS = { growth: 0.25, margin: 0.20, balance: 0.15, exec: 0.25, val: 0.15 };
+      function catReadScorecard() {
+        return {
+          growth: Number(document.getElementById('cat-sc-growth')?.value || 80),
+          margin: Number(document.getElementById('cat-sc-margin')?.value || 80),
+          balance: Number(document.getElementById('cat-sc-balance')?.value || 80),
+          exec: Number(document.getElementById('cat-sc-exec')?.value || 80),
+          val: Number(document.getElementById('cat-sc-val')?.value || 80),
+        };
+      }
+      function catComputeScorecard(sc) {
+        return Math.round(
+          sc.growth * CAT_SC_WEIGHTS.growth +
+          sc.margin * CAT_SC_WEIGHTS.margin +
+          sc.balance * CAT_SC_WEIGHTS.balance +
+          sc.exec * CAT_SC_WEIGHTS.exec +
+          sc.val * CAT_SC_WEIGHTS.val
+        );
+      }
+      window.catRecalcScorecard = function () {
+        const sc = catReadScorecard();
+        Object.entries(sc).forEach(([k, v]) => {
+          const el = document.getElementById(`cat-sc-${k}-v`);
+          if (el) el.textContent = String(v);
+        });
+        const total = catComputeScorecard(sc);
+        const totEl = document.getElementById('cat-sc-total');
+        if (totEl) totEl.textContent = `${total} / 100`;
+        const scoreInput = document.getElementById('cat-co-score');
+        if (scoreInput) scoreInput.value = String(total);
+      };
+      window.catApplyScorecardToScore = function () {
+        catRecalcScorecard();
+        showToast('Weighted thesis score applied!');
+      };
+
       window.catOpenCompanyModal = function (id) {
         const c = id ? catData.find(x => x.id === id) : null;
         document.getElementById('cat-co-modal-title').textContent = c ? `Edit ${c.name}` : 'Add Company';
@@ -9102,11 +10576,22 @@ UNIFIED_APP_PAGE = r"""<!DOCTYPE html>
         document.getElementById('cat-co-name').value = c ? c.name : '';
         document.getElementById('cat-co-ticker').value = c ? (c.ticker || '') : '';
         document.getElementById('cat-co-sector').value = c ? (c.sector || '') : '';
-        document.getElementById('cat-co-score').value = c ? String(c.score || 0) : '80';
+        const baseScore = c ? Number(c.score || 0) : 80;
+        document.getElementById('cat-co-score').value = String(baseScore);
         document.getElementById('cat-co-conv').value = c ? (c.conviction || 'High') : 'High';
         document.getElementById('cat-co-status').value = c ? (c.status || 'On Track') : 'On Track';
         document.getElementById('cat-co-dated').value = c ? (c.dated_catalysts || '') : '';
         document.getElementById('cat-co-cap').value = c ? (c.capacity_drivers || '') : '';
+        const sc = (c && c.scorecard && typeof c.scorecard === 'object') ? c.scorecard : {};
+        ['growth', 'margin', 'balance', 'exec', 'val'].forEach(k => {
+          const val = Number.isFinite(Number(sc[k])) ? Number(sc[k]) : baseScore;
+          const inp = document.getElementById(`cat-sc-${k}`);
+          if (inp) inp.value = String(Math.max(0, Math.min(100, val)));
+          const lbl = document.getElementById(`cat-sc-${k}-v`);
+          if (lbl) lbl.textContent = String(Math.max(0, Math.min(100, val)));
+        });
+        const totEl = document.getElementById('cat-sc-total');
+        if (totEl) totEl.textContent = `${catComputeScorecard(catReadScorecard())} / 100`;
         document.getElementById('cat-company-modal').showModal();
       };
 
@@ -9122,6 +10607,7 @@ UNIFIED_APP_PAGE = r"""<!DOCTYPE html>
           status: document.getElementById('cat-co-status').value,
           dated_catalysts: document.getElementById('cat-co-dated').value.trim(),
           capacity_drivers: document.getElementById('cat-co-cap').value.trim(),
+          scorecard: catReadScorecard(),
         };
         const url = id ? `/api/catalysts/companies/${id}` : '/api/catalysts/companies';
         const res = await fetch(url, {
@@ -9635,6 +11121,280 @@ UNIFIED_APP_PAGE = r"""<!DOCTYPE html>
         showToast(`Mind map drawn for ${targets.length === 1 ? targets[0].name : targets.length + ' companies'}! (Ctrl+Z to restore previous)`);
       };
 
+      let catViewMode = 'cards';
+      window.catSetViewMode = function (mode) {
+        catViewMode = ['cards', 'roadmap', 'matrix'].includes(mode) ? mode : 'cards';
+        ['cards', 'roadmap', 'matrix'].forEach(m => {
+          document.getElementById(`cat-vm-${m}`)?.classList.toggle('is-active', m === catViewMode);
+        });
+        const lEl = document.getElementById('cat-list');
+        const rEl = document.getElementById('cat-roadmap');
+        const mEl = document.getElementById('cat-matrix');
+        if (lEl) lEl.hidden = catViewMode !== 'cards';
+        if (rEl) rEl.hidden = catViewMode !== 'roadmap';
+        if (mEl) mEl.hidden = catViewMode !== 'matrix';
+        catRender();
+      };
+
+      window.catFocusCompany = function (companyId) {
+        catSetViewMode('cards');
+        setTimeout(() => {
+          const el = document.querySelector(`.cat-card[data-cat-id="${companyId}"]`);
+          if (el) {
+            el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+            el.classList.add('is-highlight');
+            setTimeout(() => el.classList.remove('is-highlight'), 2200);
+          }
+        }, 40);
+      };
+
+      window.catCycleItemStatus = function (itemId, curStatus) {
+        const order = ['Pending', 'Verified', 'Delayed', 'Missed'];
+        const next = order[(order.indexOf(curStatus) + 1) % order.length];
+        catUpdateItem(itemId, { status: next });
+        showToast(`Checkpoint → ${next}`);
+      };
+
+      window.catExport = function (fmt) {
+        window.location.href = `/api/catalysts/export?format=${encodeURIComponent(fmt || 'json')}`;
+      };
+
+      window.catImportJson = async function (event) {
+        const file = event.target?.files?.[0];
+        if (!file) return;
+        try {
+          const text = await file.text();
+          const data = JSON.parse(text);
+          const res = await fetch('/api/catalysts/import', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(data),
+          });
+          if (!res.ok) {
+            const err = await res.json().catch(() => ({}));
+            showToast(err.error || 'Import failed');
+            return;
+          }
+          const out = await res.json();
+          await catLoad();
+          showToast(`Imported ${out.added_companies} company(s), ${out.added_items} checkpoint(s) (${out.skipped_companies} skipped).`);
+        } catch (_) {
+          showToast('Invalid JSON backup file');
+        } finally {
+          event.target.value = '';
+        }
+      };
+
+      function catRenderAlerts() {
+        const banner = document.getElementById('cat-alerts-banner');
+        if (!banner) return;
+        const alerts = [];
+        const today = todayStr();
+        const soonDt = new Date();
+        soonDt.setDate(soonDt.getDate() + 14);
+        const soonStr = `${soonDt.getFullYear()}-${String(soonDt.getMonth() + 1).padStart(2, '0')}-${String(soonDt.getDate()).padStart(2, '0')}`;
+        const staleMs = 30 * 24 * 3600 * 1000;
+
+        for (const c of catData) {
+          const items = c.items || [];
+          const missed = items.filter(i => i.status === 'Missed').length;
+          const delayed = items.filter(i => i.status === 'Delayed').length;
+          if (missed > 0) alerts.push({ sev: 'red', label: `⛔ ${c.name}: ${missed} missed`, cid: c.id });
+          if (delayed > 0) alerts.push({ sev: 'amber', label: `⚠ ${c.name}: ${delayed} delayed`, cid: c.id });
+          for (const it of items) {
+            if (it.status === 'Pending' && it.due_date) {
+              if (it.due_date < today) alerts.push({ sev: 'red', label: `Overdue: ${c.ticker || c.name} — ${it.target_quarter || it.due_date}`, cid: c.id });
+              else if (it.due_date <= soonStr) alerts.push({ sev: 'amber', label: `Due soon (${it.due_date}): ${c.ticker || c.name}`, cid: c.id });
+            }
+          }
+          if (c.updated_at) {
+            const age = Date.now() - new Date(c.updated_at).getTime();
+            if (Number.isFinite(age) && age > staleMs) {
+              alerts.push({ sev: 'muted', label: `Stale (>30d): ${c.ticker || c.name}`, cid: c.id });
+            }
+          }
+        }
+        if (!alerts.length) {
+          banner.hidden = true;
+          banner.innerHTML = '';
+          return;
+        }
+        banner.hidden = false;
+        banner.innerHTML = `
+          <div class="cat-alerts-head">
+            <span>🔔 Thesis Health Radar (${alerts.length} alert${alerts.length === 1 ? '' : 's'})</span>
+            <span style="font-size:0.72rem; font-weight:500; color:var(--muted);">Tap any chip to jump to company</span>
+          </div>
+          <div class="cat-alert-chips">
+            ${alerts.slice(0, 10).map(a => `<button type="button" class="cat-alert-chip sev-${a.sev}" onclick="catFocusCompany(${a.cid})">${esc(a.label)}</button>`).join('')}
+          </div>
+        `;
+      }
+
+      function catRenderRoadmap(list, qtrF) {
+        const box = document.getElementById('cat-roadmap');
+        if (!box) return;
+        const groups = new Map();
+        for (const c of list) {
+          for (const it of (c.items || [])) {
+            if (qtrF && it.target_quarter !== qtrF) continue;
+            const q = (it.target_quarter || 'TBD').trim();
+            if (!groups.has(q)) groups.set(q, []);
+            groups.get(q).push({ company: c, item: it });
+          }
+        }
+        if (!groups.size) {
+          box.innerHTML = `<div class="empty-box">No checkpoints match your filters.</div>`;
+          return;
+        }
+        const qRank = q => {
+          const m = q.match(/Q([1-4])\s*FY(\d{2})/i);
+          if (m) return Number(m[2]) * 10 + Number(m[1]);
+          const f = q.match(/FY(\d{2})/i);
+          if (f) return Number(f[1]) * 10 + 5;
+          const y = q.match(/20(\d{2})/);
+          if (y) return Number(y[1]) * 10 + 8;
+          return 9999;
+        };
+        const sortedQtrs = Array.from(groups.keys()).sort((a, b) => qRank(a) - qRank(b) || a.localeCompare(b));
+        const stSlug = s => String(s || '').toLowerCase().replace(/\s+/g, '-');
+        const today = todayStr();
+        const soonDt = new Date(); soonDt.setDate(soonDt.getDate() + 14);
+        const soonStr = `${soonDt.getFullYear()}-${String(soonDt.getMonth() + 1).padStart(2, '0')}-${String(soonDt.getDate()).padStart(2, '0')}`;
+
+        box.innerHTML = `<div class="cat-roadmap-grid">` + sortedQtrs.map(q => {
+          const rows = groups.get(q);
+          const doneN = rows.filter(r => r.item.status === 'Verified').length;
+          return `
+            <div class="cat-qtr-col">
+              <div class="cat-qtr-head">
+                <span>${esc(q)}</span>
+                <span class="pill ${doneN === rows.length ? 'pill-green' : 'pill-blue'}">${doneN}/${rows.length}</span>
+              </div>
+              <div class="cat-qtr-items">
+                ${rows.map(({ company: c, item: it }) => {
+                  const dueSoon = it.status === 'Pending' && it.due_date && it.due_date <= soonStr;
+                  const dueLbl = it.due_date ? (it.due_date < today ? `Overdue ${it.due_date}` : `Due ${it.due_date}`) : '';
+                  return `
+                    <div class="cat-rm-card st-${stSlug(it.status)}${dueSoon ? ' is-due-soon' : ''}">
+                      <div style="display:flex; justify-content:space-between; align-items:center; gap:6px;">
+                        <button type="button" style="border:0; background:none; padding:0; cursor:pointer; font-weight:700; color:var(--accent); font-size:0.75rem;" onclick="catFocusCompany(${c.id})">${esc(c.ticker || c.name)}</button>
+                        <button type="button" class="pill ${it.status === 'Verified' ? 'pill-green' : (it.status === 'Missed' ? 'pill-red' : (it.status === 'Delayed' ? 'pill-amber' : ''))}" style="cursor:pointer;" title="Tap to cycle status" onclick="catCycleItemStatus(${it.id}, '${esc(it.status)}')">${esc(it.status)}</button>
+                      </div>
+                      <div style="font-weight:600; color:var(--text); line-height:1.35;">${esc(it.title)}</div>
+                      <div style="display:flex; justify-content:space-between; align-items:center; gap:6px; flex-wrap:wrap; font-size:0.7rem; color:var(--muted);">
+                        <span>${esc(it.category || '')}${it.target_metric ? ' · ' + esc(it.target_metric) : ''}</span>
+                        ${dueLbl ? `<span style="color:var(--amber); font-weight:600;">${esc(dueLbl)}</span>` : ''}
+                      </div>
+                      <div style="display:flex; justify-content:flex-end;">
+                        <button type="button" class="btn btn-xs" onclick="catPushToPlanner('${esc(c.name).replace(/'/g, "\\'")}', '${esc(it.target_quarter).replace(/'/g, "\\'")}', '${esc(it.title).replace(/'/g, "\\'")}', '${esc(it.due_date || '')}')">→ Plan</button>
+                      </div>
+                    </div>
+                  `;
+                }).join('')}
+              </div>
+            </div>
+          `;
+        }).join('') + `</div>`;
+      }
+
+      function catRenderMatrix(list) {
+        const box = document.getElementById('cat-matrix');
+        if (!box) return;
+        if (!list.length) {
+          box.innerHTML = `<div class="empty-box">No companies to plot.</div>`;
+          return;
+        }
+        const W = 760, H = 400, padL = 74, padR = 44, padT = 36, padB = 48;
+        const plotW = W - padL - padR;
+        const plotH = H - padT - padB;
+        const xOf = pct => padL + (Math.max(0, Math.min(100, pct)) / 100) * plotW;
+        const yOf = sc => padT + (1 - Math.max(0, Math.min(100, sc)) / 100) * plotH;
+        const colorOf = st => {
+          if (st === 'On Track' || st === 'Played Out') return '#16a34a';
+          if (st === 'Thesis Broken') return '#dc2626';
+          return '#d97706';
+        };
+        const radiusOf = conv => conv === 'High' ? 14 : (conv === 'Medium' ? 11 : 8);
+
+        const gridLines = [0, 25, 50, 75, 100].map(v => `
+          <line x1="${xOf(v)}" y1="${padT}" x2="${xOf(v)}" y2="${H - padB}" stroke="var(--border-subtle)" stroke-dasharray="${v === 50 ? '5,4' : '2,4'}" />
+          <text x="${xOf(v)}" y="${H - padB + 18}" text-anchor="middle" fill="var(--muted)" font-size="11" font-family="var(--font-mono)">${v}%</text>
+          <line x1="${padL}" y1="${yOf(v)}" x2="${W - padR}" y2="${yOf(v)}" stroke="var(--border-subtle)" stroke-dasharray="${v === 50 ? '5,4' : '2,4'}" />
+          <text x="${padL - 10}" y="${yOf(v) + 4}" text-anchor="end" fill="var(--muted)" font-size="11" font-family="var(--font-mono)">${v}</text>
+        `).join('');
+
+        // Compute base positions then run deterministic repulsion so bubbles & labels never pile up
+        const nodes = list.map(c => {
+          const items = c.items || [];
+          const doneN = items.filter(i => i.status === 'Verified').length;
+          const pct = items.length ? Math.round((doneN / items.length) * 100) : 0;
+          return {
+            c, items, doneN, pct,
+            r: radiusOf(c.conviction),
+            col: colorOf(c.status),
+            lbl: c.ticker || c.name.slice(0, 10),
+            cx: xOf(pct),
+            cy: yOf(Number(c.score || 0)),
+          };
+        }).sort((a, b) => a.pct - b.pct || b.c.score - a.c.score);
+
+        // Spread clustered bubbles gently horizontally inside plot bounds
+        for (let iter = 0; iter < 14; iter++) {
+          for (let i = 0; i < nodes.length; i++) {
+            for (let j = i + 1; j < nodes.length; j++) {
+              const a = nodes[i], b = nodes[j];
+              const dx = b.cx - a.cx;
+              const dy = b.cy - a.cy;
+              const minDx = Math.max(a.lbl.length, b.lbl.length) * 4.2 + a.r + b.r + 12;
+              const minDy = 38;
+              if (Math.abs(dx) < minDx && Math.abs(dy) < minDy) {
+                const shift = (minDx - Math.abs(dx)) / 2;
+                const dir = dx >= 0 ? 1 : -1;
+                a.cx -= dir * shift * 0.65;
+                b.cx += dir * shift * 0.65;
+              }
+            }
+          }
+          for (const n of nodes) {
+            n.cx = Math.max(padL + n.r + 24, Math.min(W - padR - n.r - 18, n.cx));
+            n.cy = Math.max(padT + n.r + 14, Math.min(H - padB - n.r - 6, n.cy));
+          }
+        }
+
+        const bubbles = nodes.map(n => `
+            <g style="cursor:pointer;" onclick="catFocusCompany(${n.c.id})">
+              <title>${esc(n.c.name)} · Score: ${n.c.score}/100 · Verified: ${n.doneN}/${n.items.length} (${n.pct}%) · ${esc(n.c.status)} (${esc(n.c.conviction)})</title>
+              <circle cx="${n.cx.toFixed(1)}" cy="${n.cy.toFixed(1)}" r="${n.r}" fill="${n.col}" fill-opacity="0.22" stroke="${n.col}" stroke-width="2.5"></circle>
+              <text x="${n.cx.toFixed(1)}" y="${(n.cy - n.r - 5).toFixed(1)}" text-anchor="middle" fill="var(--text)" font-size="10.5" font-weight="700" font-family="var(--font-mono)">${esc(n.lbl)}</text>
+              <text x="${n.cx.toFixed(1)}" y="${(n.cy + 3.5).toFixed(1)}" text-anchor="middle" fill="var(--text)" font-size="9.5" font-weight="800" font-family="var(--font-mono)">${n.c.score}</text>
+            </g>
+          `).join('');
+
+        box.innerHTML = `
+          <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px;">
+            <div>
+              <strong style="font-size:0.95rem;">Conviction vs. Checkpoint Execution Matrix</strong>
+              <div style="font-size:0.75rem; color:var(--muted);">Top-right = high-scoring thesis with verified execution. Click any bubble to open company card.</div>
+            </div>
+            <div class="cat-matrix-legend">
+              <span><i class="cat-legend-dot" style="background:#16a34a;"></i>On Track / Played Out</span>
+              <span><i class="cat-legend-dot" style="background:#d97706;"></i>Watching / Delayed</span>
+              <span><i class="cat-legend-dot" style="background:#dc2626;"></i>Thesis Broken</span>
+              <span style="font-family:var(--font-mono);">Size = Conviction</span>
+            </div>
+          </div>
+          <svg class="cat-matrix-svg" viewBox="0 0 ${W} ${H}" role="img" aria-label="Conviction vs Execution scatter chart">
+            ${gridLines}
+            <text x="${xOf(75)}" y="${padT + 16}" text-anchor="middle" fill="var(--green)" font-size="10.5" font-weight="700" opacity="0.8">PROVEN LEADERS</text>
+            <text x="${xOf(25)}" y="${padT + 16}" text-anchor="middle" fill="var(--accent)" font-size="10.5" font-weight="700" opacity="0.8">UPCOMING INFLECTIONS</text>
+            <text x="${padL + plotW / 2}" y="${H - 10}" text-anchor="middle" fill="var(--muted)" font-size="11.5" font-weight="700">Checkpoint Verification Rate (%)</text>
+            <text x="16" y="${padT + plotH / 2}" text-anchor="middle" fill="var(--muted)" font-size="11.5" font-weight="700" transform="rotate(-90 16 ${padT + plotH / 2})">Thesis Score (0–100)</text>
+            ${bubbles}
+          </svg>
+        `;
+      }
+
       window.catRender = function () {
         const box = document.getElementById('cat-list');
         if (!box) return;
@@ -9644,6 +11404,7 @@ UNIFIED_APP_PAGE = r"""<!DOCTYPE html>
         document.getElementById('cat-kpi-verified').textContent = String(allItems.filter(i => i.status === 'Verified').length);
         document.getElementById('cat-kpi-delayed').textContent = String(allItems.filter(i => i.status === 'Delayed').length);
         document.getElementById('cat-kpi-missed').textContent = String(allItems.filter(i => i.status === 'Missed').length);
+        catRenderAlerts();
 
         const qSel = document.getElementById('cat-flt-qtr');
         if (qSel) {
@@ -9654,6 +11415,8 @@ UNIFIED_APP_PAGE = r"""<!DOCTYPE html>
         }
 
         const { list, qtrF } = catGetFilteredList();
+        if (catViewMode === 'roadmap') { catRenderRoadmap(list, qtrF); return; }
+        if (catViewMode === 'matrix') { catRenderMatrix(list); return; }
 
         if (!list.length) {
           box.innerHTML = `<div class="empty-box">No companies match your filters.</div>`;
@@ -9669,7 +11432,7 @@ UNIFIED_APP_PAGE = r"""<!DOCTYPE html>
           const totN = (c.items || []).length;
           const pct = totN ? Math.round((doneN / totN) * 100) : 0;
           return `
-            <div class="cat-card st-${stSlug(c.status)}">
+            <div class="cat-card st-${stSlug(c.status)}" data-cat-id="${c.id}">
               <div class="cat-card-head">
                 <div style="display:flex; gap:10px; align-items:center; flex-wrap:wrap;">
                   <span class="cat-score-badge">${c.score}/100</span>
@@ -9752,6 +11515,158 @@ UNIFIED_APP_PAGE = r"""<!DOCTYPE html>
       };
 
       // ===================================================================
+      // Mobile Quick-Access Shell, Quick-Capture FAB & Phone QR Pairing
+      // ===================================================================
+      let qaTab = 'task';
+      window.qaOpen = function (defaultTab) {
+        const modal = document.getElementById('quick-add-modal');
+        if (!modal) return;
+        const coSel = document.getElementById('qa-cat-company');
+        if (coSel) {
+          coSel.innerHTML = catData.length
+            ? catData.map(c => `<option value="${c.id}">${esc(c.name)}${c.ticker ? ' (' + esc(c.ticker) + ')' : ''}</option>`).join('')
+            : `<option value="">No companies yet</option>`;
+        }
+        const preferred = defaultTab || (ws.activeView === 'catalysts' ? 'cat' : 'task');
+        qaSwitchTab(preferred);
+        modal.showModal();
+        setTimeout(() => {
+          const inp = preferred === 'cat'
+            ? document.getElementById('qa-cat-text')
+            : document.getElementById('qa-task-title');
+          inp?.focus();
+        }, 40);
+      };
+      window.qaSwitchTab = function (tab) {
+        qaTab = tab === 'cat' ? 'cat' : 'task';
+        document.getElementById('qa-tab-task')?.classList.toggle('is-active', qaTab === 'task');
+        document.getElementById('qa-tab-cat')?.classList.toggle('is-active', qaTab === 'cat');
+        const ft = document.getElementById('qa-form-task');
+        const fc = document.getElementById('qa-form-cat');
+        if (ft) ft.hidden = qaTab !== 'task';
+        if (fc) fc.hidden = qaTab !== 'cat';
+      };
+      window.qaPickSlots = function (slots) {
+        const hidden = document.getElementById('qa-task-slots');
+        if (hidden) hidden.value = String(slots);
+        document.querySelectorAll('#qa-form-task .qa-chip').forEach(btn => {
+          btn.classList.toggle('is-active', Number(btn.dataset.slots) === Number(slots));
+        });
+      };
+      window.qaToggleCatKind = function () {
+        const kind = document.getElementById('qa-cat-kind')?.value || 'update';
+        const vw = document.getElementById('qa-cat-verdict-wrap');
+        const lbl = document.getElementById('qa-cat-text-lbl');
+        const ta = document.getElementById('qa-cat-text');
+        if (vw) vw.hidden = kind !== 'update';
+        if (lbl) lbl.textContent = kind === 'update' ? 'Update Summary *' : 'Checkpoint Title *';
+        if (ta) ta.placeholder = kind === 'update'
+          ? 'Quick concall takeaway, metric hit, or risk…'
+          : 'e.g., Q3 EBITDA margin > 30% & Bio 4 qualified';
+      };
+      window.qaSaveTask = function (e) {
+        e.preventDefault();
+        const title = document.getElementById('qa-task-title').value.trim();
+        if (!title) return;
+        const slotsCount = Math.max(1, Number(document.getElementById('qa-task-slots').value || 1));
+        const prio = document.getElementById('qa-task-prio').value || 'normal';
+        const mode = document.getElementById('qa-task-sched').value || 'auto-today';
+        const today = todayStr();
+        let schedDate = null;
+        let schedSlot = null;
+        if (mode === 'auto-today') {
+          const found = plFindNextOpenSlot(today, slotsCount, Math.max(16, currentSlotIdx() + 1));
+          if (found !== null) { schedDate = today; schedSlot = found; }
+        }
+        ws.planner.todos.unshift({
+          id: uid('td'),
+          title,
+          priority: prio,
+          category: 'deep-work',
+          slotsCount,
+          done: false,
+          repeat: 'none',
+          scheduledDate: schedDate,
+          scheduledStartSlot: schedSlot,
+          dueDate: today,
+          reminder: { enabled: schedDate !== null, leadMinutes: 10, firedKey: null },
+          createdAt: Date.now(),
+        });
+        document.getElementById('qa-task-title').value = '';
+        document.getElementById('quick-add-modal').close();
+        saveWs();
+        plRenderAll();
+        showToast(schedSlot !== null ? `Scheduled "${title}" at ${slotRange(schedSlot, slotsCount)}` : `Added "${title}" to backlog`);
+      };
+      window.qaSaveCatalyst = async function (e) {
+        e.preventDefault();
+        const cid = Number(document.getElementById('qa-cat-company').value || 0);
+        const kind = document.getElementById('qa-cat-kind').value || 'update';
+        const qtr = document.getElementById('qa-cat-qtr').value.trim() || 'Q3 FY27';
+        const text = document.getElementById('qa-cat-text').value.trim();
+        if (!cid || !text) { showToast('Select a company and enter text'); return; }
+        let res;
+        if (kind === 'update') {
+          res = await fetch('/api/catalysts/updates', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              company_id: cid,
+              quarter: qtr,
+              entry_date: todayStr(),
+              verdict: document.getElementById('qa-cat-verdict').value || 'On Track',
+              summary: text,
+            }),
+          });
+        } else {
+          res = await fetch('/api/catalysts/items', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              company_id: cid,
+              target_quarter: qtr,
+              category: 'Pipeline',
+              title: text,
+              status: 'Pending',
+            }),
+          });
+        }
+        if (!res.ok) { showToast('Could not save catalyst entry'); return; }
+        document.getElementById('qa-cat-text').value = '';
+        document.getElementById('quick-add-modal').close();
+        await catLoad();
+        showToast(kind === 'update' ? 'Quarterly update logged!' : 'Checkpoint added!');
+      };
+
+      window.openPhoneModal = function () {
+        const shareTxt = (document.getElementById('bm-share-url')?.textContent || '').trim();
+        const url = (shareTxt && shareTxt.startsWith('http')) ? shareTxt : window.location.origin;
+        const inp = document.getElementById('phone-share-url');
+        const img = document.getElementById('phone-qr-img');
+        if (inp) inp.value = url;
+        if (img) img.src = `/api/qr.svg?text=${encodeURIComponent(url)}`;
+        document.getElementById('phone-pair-modal')?.showModal();
+      };
+      window.toggleMobileMore = function (open) {
+        const sheet = document.getElementById('mobile-more-sheet');
+        if (sheet) sheet.hidden = !open;
+      };
+      window.cycleThemeMobile = function () {
+        const order = ['light', 'warm', 'dark'];
+        const cur = document.documentElement.getAttribute('data-theme') || 'light';
+        const next = order[(order.indexOf(cur) + 1) % order.length];
+        setTheme(next);
+        showToast(`Theme: ${next}`);
+      };
+      window.addEventListener('keydown', (e) => {
+        if (e.key.toLowerCase() !== 'q' || e.ctrlKey || e.metaKey || e.altKey) return;
+        const tag = (document.activeElement?.tagName || '').toLowerCase();
+        if (['input', 'textarea', 'select'].includes(tag) || document.querySelector('dialog[open]')) return;
+        e.preventDefault();
+        qaOpen();
+      });
+
+      // ===================================================================
       // Bootstrap
       // ===================================================================
       loadWs();
@@ -9764,7 +11679,12 @@ UNIFIED_APP_PAGE = r"""<!DOCTYPE html>
       catLoad();
       fsLoadFiles();
       const hashView = location.hash.slice(1);
-      switchView(['mindmap', 'diagrams', 'planner', 'batches', 'prompts', 'catalysts', 'bookmarks'].includes(hashView) ? hashView : 'mindmap');
+      if (hashView === 'quick-add') {
+        switchView('planner');
+        setTimeout(() => qaOpen('task'), 120);
+      } else {
+        switchView(['mindmap', 'diagrams', 'planner', 'batches', 'prompts', 'catalysts', 'bookmarks'].includes(hashView) ? hashView : 'mindmap');
+      }
       if (ws.activeView === 'mindmap') mmFitView();
       loadWsFromServer();
       setInterval(() => pollWsVersion(false), 5000);
@@ -9976,6 +11896,31 @@ class BookmarkHandler(BaseHTTPRequestHandler):
                 {"browser": p["browser"], "browser_label": p["browser_label"], "profile": p["profile"]}
                 for p in profiles
             ])
+            return
+
+        if parsed.path == "/api/qr.svg":
+            qs = parse_qs(parsed.query)
+            text = (qs.get("text") or [self.share_url])[0].strip() or self.share_url
+            body = generate_qr_svg(text, scale=6, border=4).encode("utf-8")
+            self.send_response(HTTPStatus.OK)
+            self.send_header("Content-Type", "image/svg+xml; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(body)
+            return
+
+        if parsed.path == "/api/catalysts/export":
+            qs = parse_qs(parsed.query)
+            fmt = (qs.get("format") or ["json"])[0]
+            body, ctype, fname = build_catalysts_export(self.catalyst_db_path, fmt)
+            self.send_response(HTTPStatus.OK)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Disposition", f'attachment; filename="{fname}"')
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(body)
             return
 
         if parsed.path == "/api/catalysts":
@@ -10227,6 +12172,113 @@ class BookmarkHandler(BaseHTTPRequestHandler):
             self._send_json(HTTPStatus.OK, {"ok": True, "id": cid, "created_checkpoints": created_count})
             return
 
+        if parsed.path == "/api/catalysts/import":
+            try:
+                data = self._read_json()
+            except json.JSONDecodeError:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Invalid JSON"})
+                return
+            companies = data.get("companies")
+            if not isinstance(companies, list):
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Expected JSON object with 'companies' list"})
+                return
+            now = datetime.now().isoformat(timespec="seconds")
+            added_cos = 0
+            added_items = 0
+            added_updates = 0
+            skipped_cos = 0
+            with CATALYST_DB_LOCK:
+                conn = get_catalyst_connection(self.catalyst_db_path)
+                try:
+                    existing = {
+                        (r["name"] or "").strip().lower()
+                        for r in conn.execute("SELECT name FROM companies").fetchall()
+                    }
+                    for c in companies:
+                        if not isinstance(c, dict):
+                            continue
+                        name = (c.get("name") or "").strip()
+                        if not name:
+                            continue
+                        if name.lower() in existing:
+                            skipped_cos += 1
+                            continue
+                        sc = c.get("scorecard") if isinstance(c.get("scorecard"), dict) else {}
+                        sc_json = json.dumps(sc) if sc else (c.get("scorecard_json") or "{}")
+                        cur = conn.execute(
+                            """
+                            INSERT INTO companies (name, ticker, sector, score, conviction, status, dated_catalysts, capacity_drivers, company_notes, notes_updated_at, scorecard_json, created_at, updated_at)
+                            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            """,
+                            (
+                                name,
+                                (c.get("ticker") or "").strip().upper(),
+                                (c.get("sector") or "").strip(),
+                                int(c.get("score") or 0),
+                                (c.get("conviction") or "High").strip(),
+                                (c.get("status") or "On Track").strip(),
+                                (c.get("dated_catalysts") or "").strip(),
+                                (c.get("capacity_drivers") or "").strip(),
+                                str(c.get("company_notes") or ""),
+                                str(c.get("notes_updated_at") or ""),
+                                sc_json,
+                                now, now,
+                            ),
+                        )
+                        cid = cur.lastrowid
+                        existing.add(name.lower())
+                        added_cos += 1
+                        for it in (c.get("items") or []):
+                            if not isinstance(it, dict) or not (it.get("title") or "").strip():
+                                continue
+                            conn.execute(
+                                """
+                                INSERT INTO catalysts (company_id, target_quarter, title, category, target_metric, actual_value, status, due_date, created_at, updated_at)
+                                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                                """,
+                                (
+                                    cid,
+                                    (it.get("target_quarter") or "").strip(),
+                                    (it.get("title") or "").strip(),
+                                    (it.get("category") or "Pipeline").strip(),
+                                    (it.get("target_metric") or "").strip(),
+                                    (it.get("actual_value") or "").strip(),
+                                    (it.get("status") or "Pending").strip(),
+                                    (it.get("due_date") or "").strip(),
+                                    now, now,
+                                ),
+                            )
+                            added_items += 1
+                        for u in (c.get("updates") or []):
+                            if not isinstance(u, dict) or not (u.get("summary") or "").strip():
+                                continue
+                            conn.execute(
+                                """
+                                INSERT INTO catalyst_updates (company_id, quarter, entry_date, summary, verdict, created_at)
+                                VALUES (?, ?, ?, ?, ?, ?)
+                                """,
+                                (
+                                    cid,
+                                    (u.get("quarter") or "").strip(),
+                                    (u.get("entry_date") or datetime.now().strftime("%Y-%m-%d")).strip(),
+                                    (u.get("summary") or "").strip(),
+                                    (u.get("verdict") or "On Track").strip(),
+                                    now,
+                                ),
+                            )
+                            added_updates += 1
+                    conn.commit()
+                finally:
+                    conn.close()
+            self._send_json(HTTPStatus.CREATED, {
+                "ok": True,
+                "added_companies": added_cos,
+                "skipped_companies": skipped_cos,
+                "added_items": added_items,
+                "added_updates": added_updates,
+            })
+            return
+
         if parsed.path == "/api/catalysts/companies":
             try:
                 data = self._read_json()
@@ -10238,13 +12290,15 @@ class BookmarkHandler(BaseHTTPRequestHandler):
                 self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Company name is required"})
                 return
             now = datetime.now().isoformat(timespec="seconds")
+            sc = data.get("scorecard")
+            sc_json = json.dumps(sc) if isinstance(sc, dict) else "{}"
             with CATALYST_DB_LOCK:
                 conn = get_catalyst_connection(self.catalyst_db_path)
                 try:
                     cur = conn.execute(
                         """
-                        INSERT INTO companies (name, ticker, sector, score, conviction, status, dated_catalysts, capacity_drivers, company_notes, created_at, updated_at)
-                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        INSERT INTO companies (name, ticker, sector, score, conviction, status, dated_catalysts, capacity_drivers, company_notes, scorecard_json, created_at, updated_at)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                         """,
                         (
                             name,
@@ -10256,6 +12310,7 @@ class BookmarkHandler(BaseHTTPRequestHandler):
                             (data.get("dated_catalysts") or "").strip(),
                             (data.get("capacity_drivers") or "").strip(),
                             (data.get("company_notes") or ""),
+                            sc_json,
                             now, now,
                         ),
                     )
@@ -10555,11 +12610,17 @@ class BookmarkHandler(BaseHTTPRequestHandler):
             with CATALYST_DB_LOCK:
                 conn = get_catalyst_connection(self.catalyst_db_path)
                 try:
+                    existing_row = conn.execute("SELECT scorecard_json FROM companies WHERE id=?", (cid,)).fetchone()
+                    if not existing_row:
+                        self._send_json(HTTPStatus.NOT_FOUND, {"error": "Company not found"})
+                        return
+                    sc = data.get("scorecard")
+                    sc_json = json.dumps(sc) if isinstance(sc, dict) else (existing_row["scorecard_json"] or "{}")
                     if "company_notes" in data:
                         cur = conn.execute(
                             """
                             UPDATE companies SET name=?, ticker=?, sector=?, score=?, conviction=?, status=?,
-                                dated_catalysts=?, capacity_drivers=?, company_notes=?, updated_at=?
+                                dated_catalysts=?, capacity_drivers=?, company_notes=?, scorecard_json=?, updated_at=?
                             WHERE id=?
                             """,
                             (
@@ -10572,6 +12633,7 @@ class BookmarkHandler(BaseHTTPRequestHandler):
                                 (data.get("dated_catalysts") or "").strip(),
                                 (data.get("capacity_drivers") or "").strip(),
                                 str(data.get("company_notes") or ""),
+                                sc_json,
                                 now, cid,
                             ),
                         )
@@ -10579,7 +12641,7 @@ class BookmarkHandler(BaseHTTPRequestHandler):
                         cur = conn.execute(
                             """
                             UPDATE companies SET name=?, ticker=?, sector=?, score=?, conviction=?, status=?,
-                                dated_catalysts=?, capacity_drivers=?, updated_at=?
+                                dated_catalysts=?, capacity_drivers=?, scorecard_json=?, updated_at=?
                             WHERE id=?
                             """,
                             (
@@ -10591,6 +12653,7 @@ class BookmarkHandler(BaseHTTPRequestHandler):
                                 (data.get("status") or "On Track").strip(),
                                 (data.get("dated_catalysts") or "").strip(),
                                 (data.get("capacity_drivers") or "").strip(),
+                                sc_json,
                                 now, cid,
                             ),
                         )
