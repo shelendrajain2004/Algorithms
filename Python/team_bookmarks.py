@@ -1211,28 +1211,34 @@ PWA_ICON_SVG = """<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 192 192">
 </svg>"""
 
 PWA_MANIFEST_JSON = json.dumps({
+    "id": "/",
     "name": "Task Studio",
     "short_name": "Task Studio",
-    "description": "Mind Map, Flow Diagrams, 30-minute Time Planner, Focus Mode, Catalysts & Team Bookmarks",
+    "description": "Mind Map, Flow Diagrams, 30-minute Time Planner, Focus Mode, Task Summary, Catalysts & Bookmarks",
     "start_url": "/#planner",
+    "scope": "/",
     "display": "standalone",
+    "display_override": ["standalone", "minimal-ui"],
     "orientation": "any",
+    "categories": ["productivity", "finance"],
     "theme_color": "#0f172a",
     "background_color": "#f5f6f7",
     "icons": [
-        {"src": "/icon-192.png", "sizes": "192x192", "type": "image/png", "purpose": "any maskable"},
-        {"src": "/icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "any maskable"},
+        {"src": "/icon-192.png", "sizes": "192x192", "type": "image/png", "purpose": "any"},
+        {"src": "/icon-192.png", "sizes": "192x192", "type": "image/png", "purpose": "maskable"},
+        {"src": "/icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "any"},
+        {"src": "/icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "maskable"},
         {"src": "/icon.svg", "sizes": "any", "type": "image/svg+xml"},
     ],
     "shortcuts": [
         {"name": "Time Planner", "short_name": "Tasks", "url": "/#planner", "icons": [{"src": "/icon-192.png", "sizes": "192x192"}]},
+        {"name": "Task Summary", "short_name": "Summary", "url": "/#summary", "icons": [{"src": "/icon-192.png", "sizes": "192x192"}]},
         {"name": "Catalyst Tracker", "short_name": "Catalysts", "url": "/#catalysts", "icons": [{"src": "/icon-192.png", "sizes": "192x192"}]},
-        {"name": "Mind Map", "short_name": "Mind Map", "url": "/#mindmap", "icons": [{"src": "/icon-192.png", "sizes": "192x192"}]},
         {"name": "Quick Capture", "short_name": "Quick Add", "url": "/#quick-add", "icons": [{"src": "/icon-192.png", "sizes": "192x192"}]},
     ],
 }, indent=2)
 
-PWA_SW_JS = """const CACHE_NAME = 'task-studio-shell-v2';
+PWA_SW_JS = """const CACHE_NAME = 'task-studio-shell-v3';
 const SHELL_URLS = ['/', '/manifest.json', '/icon.svg', '/icon-192.png', '/icon-512.png'];
 
 self.addEventListener('install', (event) => {
@@ -1394,10 +1400,12 @@ UNIFIED_APP_PAGE = r"""<!DOCTYPE html>
 <html lang="en" data-theme="light">
 <head>
   <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
-  <meta name="theme-color" content="#0f172a" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover, interactive-widget=resizes-content" />
+  <meta name="theme-color" id="meta-theme-color" content="#0f172a" />
+  <meta name="format-detection" content="telephone=no" />
   <meta name="apple-mobile-web-app-capable" content="yes" />
   <meta name="mobile-web-app-capable" content="yes" />
+  <meta name="application-name" content="Task Studio" />
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
   <meta name="apple-mobile-web-app-title" content="Task Studio" />
   <link rel="manifest" href="/manifest.json" />
@@ -3994,8 +4002,61 @@ UNIFIED_APP_PAGE = r"""<!DOCTYPE html>
     }
     .qr-box img { width: 220px; height: 220px; display: block; image-rendering: pixelated; }
 
+    .offline-banner {
+      background: #b45309;
+      color: #fff;
+      font-size: 0.78rem;
+      font-weight: 600;
+      text-align: center;
+      padding: 6px 12px;
+      position: sticky;
+      top: 0;
+      z-index: 110;
+    }
+    .offline-banner[hidden] { display: none; }
+    .install-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      border: 1px solid rgba(96, 165, 250, 0.45);
+      background: rgba(37, 99, 235, 0.25);
+      color: #eff6ff;
+      border-radius: 999px;
+      padding: 4px 10px;
+      font-size: 0.74rem;
+      font-weight: 700;
+      cursor: pointer;
+      white-space: nowrap;
+    }
+    .install-pill[hidden] { display: none; }
+
     @media (max-width: 768px) {
-      html, body, .app-shell, .view-pane { overflow-x: clip; max-width: 100%; }
+      html, body {
+        overflow-x: clip;
+        max-width: 100%;
+        overscroll-behavior-y: contain;
+        -webkit-tap-highlight-color: transparent;
+      }
+      .app-shell, .view-pane {
+        overflow-x: clip;
+        max-width: 100%;
+        min-height: 100dvh;
+      }
+      .topbar, .mobile-bottom-nav, .btn, .seg-btn, .quick-fab, .qa-chip, .mb-nav-btn {
+        user-select: none;
+        -webkit-user-select: none;
+      }
+      .topbar {
+        min-height: 50px;
+        flex-wrap: nowrap;
+        justify-content: space-between;
+        padding: max(8px, env(safe-area-inset-top)) 12px 8px;
+        gap: 8px;
+      }
+      .brand h1 { font-size: 0.96rem; white-space: nowrap; }
+      .brand-sub { display: none !important; }
+      .topbar-right { gap: 6px; flex-wrap: nowrap; }
+      .sync-pill { padding: 3px 8px; font-size: 0.7rem; }
       .pl-grid > *, .pl-left, .pl-card, .panel, .pl-top-strip, .pl-day-sched, .pl-analytics-strip {
         min-width: 0 !important;
         max-width: 100% !important;
@@ -4020,10 +4081,12 @@ UNIFIED_APP_PAGE = r"""<!DOCTYPE html>
         z-index: 90;
         display: grid;
         grid-template-columns: repeat(5, minmax(0, 1fr));
-        background: var(--surface);
+        background: color-mix(in srgb, var(--surface) 92%, transparent);
+        backdrop-filter: blur(14px);
+        -webkit-backdrop-filter: blur(14px);
         border-top: 1px solid var(--border);
-        padding: 4px 4px max(6px, env(safe-area-inset-bottom));
-        box-shadow: 0 -4px 16px rgba(15, 23, 42, 0.08);
+        padding: 4px 4px max(7px, env(safe-area-inset-bottom));
+        box-shadow: 0 -4px 18px rgba(15, 23, 42, 0.09);
       }
       .mb-nav-btn {
         display: flex;
@@ -4038,10 +4101,12 @@ UNIFIED_APP_PAGE = r"""<!DOCTYPE html>
         font-size: 0.67rem;
         font-weight: 600;
         cursor: pointer;
-        border-radius: 8px;
+        border-radius: 10px;
         position: relative;
+        transition: transform 0.1s ease, background 0.15s ease;
       }
-      .mb-nav-btn .mb-ico { font-size: 1.05rem; line-height: 1.1; }
+      .mb-nav-btn:active { transform: scale(0.93); }
+      .mb-nav-btn .mb-ico { font-size: 1.08rem; line-height: 1.1; }
       .mb-nav-btn.is-active { color: var(--accent); background: var(--accent-soft); }
       .mb-nav-badge {
         position: absolute;
@@ -4058,37 +4123,209 @@ UNIFIED_APP_PAGE = r"""<!DOCTYPE html>
         line-height: 15px;
         font-family: var(--font-mono);
       }
-      .view-pane { padding-bottom: calc(84px + env(safe-area-inset-bottom)) !important; }
+      .view-pane { padding: 10px 8px calc(88px + env(safe-area-inset-bottom)) !important; }
       .quick-fab {
         right: 14px;
         bottom: calc(74px + env(safe-area-inset-bottom));
-        width: 50px;
-        height: 50px;
+        width: 52px;
+        height: 52px;
       }
       .focus-minibar {
         bottom: calc(74px + env(safe-area-inset-bottom));
         left: 12px;
-        right: 72px;
+        right: 76px;
         transform: none;
         justify-content: space-between;
       }
       .focus-minibar-title { max-width: 100px; }
-      .toast { bottom: calc(136px + env(safe-area-inset-bottom)) !important; }
+      .toast { bottom: calc(138px + env(safe-area-inset-bottom)) !important; }
+      /* Bottom-sheet feel for dialogs on mobile */
       dialog {
+        width: 100% !important;
+        max-width: 100% !important;
         max-height: 92dvh;
         overflow-y: auto;
-        padding: 16px;
-        border-radius: 14px;
+        overscroll-behavior: contain;
+        margin: auto 0 0 0;
+        padding: 16px 16px max(22px, env(safe-area-inset-bottom));
+        border-radius: 18px 18px 0 0;
+        border-bottom: 0;
+        box-shadow: 0 -10px 34px rgba(15, 23, 42, 0.28);
       }
-      .btn, .input, .select, .textarea { min-height: 38px; max-width: 100%; }
-      .btn-xs { min-height: 30px; padding: 4px 8px; }
+      .btn, .input, .select, .textarea { min-height: 40px; max-width: 100%; }
+      /* Prevent mobile browser auto-zoom when focusing inputs */
+      .input, .select, .textarea { font-size: 16px; }
+      .btn-xs { min-height: 32px; padding: 4px 9px; font-size: 0.78rem; }
       .cat-item-row { padding: 10px; }
       .pl-todo-actions .btn, .cat-card-head .btn { flex: 1 1 auto; justify-content: center; }
+      .panel { border-radius: 12px; }
+    }
+
+    /* 5. Task Summary Report (Selected Date / Weekly / Monthly / Range) */
+    .pl-summary-panel {
+      margin-bottom: 12px;
+      scroll-margin-top: 132px;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      overflow: hidden;
+      box-shadow: var(--shadow-sm);
+    }
+    .pl-summary-summary {
+      list-style: none;
+      cursor: pointer;
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      padding: 10px 14px;
+      background: var(--surface-alt);
+      font-size: 0.84rem;
+      font-weight: 700;
+      user-select: none;
+    }
+    .pl-summary-summary::-webkit-details-marker { display: none; }
+    .pl-sum-body {
+      padding: 12px 14px;
+      display: grid;
+      gap: 12px;
+      border-top: 1px solid var(--border-subtle);
+      min-width: 0;
+    }
+    .pl-sum-toolbar {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+    .pl-sum-controls {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 6px;
+    }
+    .pl-sum-kpis {
+      display: grid;
+      grid-template-columns: repeat(6, minmax(0, 1fr));
+      gap: 8px;
+    }
+    .pl-sum-kpi {
+      background: var(--bg);
+      border: 1px solid var(--border-subtle);
+      border-left: 3px solid var(--accent);
+      border-radius: 10px;
+      padding: 9px 11px;
+      min-width: 0;
+    }
+    .pl-sum-kpi strong { display: block; font-size: 1.2rem; font-family: var(--font-mono); color: var(--text); line-height: 1.15; }
+    .pl-sum-kpi span { display: block; font-size: 0.72rem; color: var(--muted); margin-top: 2px; }
+    .pl-sum-kpi small { display: block; font-size: 0.68rem; color: var(--muted); font-family: var(--font-mono); margin-top: 2px; }
+    .pl-sum-kpi.k-green { border-left-color: var(--green); }
+    .pl-sum-kpi.k-blue { border-left-color: var(--accent); }
+    .pl-sum-kpi.k-red { border-left-color: var(--red); }
+    .pl-sum-kpi.k-amber { border-left-color: var(--amber); }
+    .pl-sum-kpi.k-purple { border-left-color: #7c3aed; }
+    .pl-sum-progress {
+      display: flex;
+      height: 10px;
+      border-radius: 999px;
+      overflow: hidden;
+      background: var(--border-subtle);
+      border: 1px solid var(--border-subtle);
+    }
+    .pl-sum-progress > i { display: block; height: 100%; transition: width 0.25s ease; }
+    .pl-sum-charts-grid {
+      display: grid;
+      grid-template-columns: 1.45fr 1fr;
+      gap: 10px;
+      min-width: 0;
+    }
+    .pl-sum-box {
+      background: var(--bg);
+      border: 1px solid var(--border-subtle);
+      border-radius: 10px;
+      padding: 10px 12px;
+      min-width: 0;
+      display: grid;
+      gap: 8px;
+      align-content: start;
+    }
+    .pl-sum-box-title {
+      font-size: 0.74rem;
+      font-weight: 700;
+      color: var(--muted);
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 6px;
+      flex-wrap: wrap;
+    }
+    .pl-sum-trend-svg { width: 100%; height: 155px; display: block; }
+    .pl-sum-cat-table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 0.76rem;
+    }
+    .pl-sum-cat-table th, .pl-sum-cat-table td {
+      padding: 5px 6px;
+      border-bottom: 1px solid var(--border-subtle);
+      text-align: right;
+      font-family: var(--font-mono);
+    }
+    .pl-sum-cat-table th:first-child, .pl-sum-cat-table td:first-child {
+      text-align: left;
+      font-family: inherit;
+      font-weight: 600;
+    }
+    .pl-sum-cat-table tr:last-child td { border-bottom: 0; }
+    .pl-sum-list-head {
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      align-items: center;
+      gap: 8px;
+    }
+    .pl-sum-list {
+      display: grid;
+      gap: 6px;
+      max-height: 310px;
+      overflow-y: auto;
+    }
+    .pl-sum-row {
+      display: flex;
+      align-items: flex-start;
+      gap: 9px;
+      padding: 8px 10px;
+      background: var(--bg);
+      border: 1px solid var(--border-subtle);
+      border-left: 3px solid var(--accent);
+      border-radius: 8px;
+      font-size: 0.8rem;
+      min-width: 0;
+    }
+    .pl-sum-row.st-done { border-left-color: var(--green); background: var(--green-soft); }
+    .pl-sum-row.st-done .pl-sum-row-title { text-decoration: line-through; opacity: 0.78; }
+    .pl-sum-row.st-overdue { border-left-color: var(--red); background: var(--red-soft); }
+    .pl-sum-row-main { flex: 1; min-width: 0; display: grid; gap: 3px; }
+    .pl-sum-row-title { font-weight: 600; color: var(--text); overflow-wrap: break-word; }
+    .pl-sum-row-meta { display: flex; flex-wrap: wrap; gap: 5px; align-items: center; font-size: 0.71rem; color: var(--muted); }
+    @media (max-width: 1080px) {
+      .pl-sum-kpis { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+      .pl-sum-charts-grid { grid-template-columns: 1fr; }
+    }
+    @media (max-width: 768px) {
+      .pl-summary-panel { min-width: 0 !important; max-width: 100% !important; }
+      .pl-sum-kpis { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+      .pl-sum-controls .segmented { flex-wrap: wrap; }
+      .pl-sum-controls input[type="date"] { width: 100%; max-width: 165px; }
     }
   </style>
 </head>
 <body>
   <div class="app-shell">
+    <div id="offline-banner" class="offline-banner" hidden>Offline — showing cached data. Changes sync when reconnected.</div>
     <!-- ==================== UNIFIED TOP BAR ==================== -->
     <header class="topbar">
       <div class="brand">
@@ -4130,6 +4367,7 @@ UNIFIED_APP_PAGE = r"""<!DOCTYPE html>
           <option value="warm">Warm Linen</option>
           <option value="dark">Dark Slate</option>
         </select>
+        <button type="button" id="btn-install-pwa" class="install-pill" hidden onclick="installPwaApp()" title="Install Task Studio as an Android app">📲 Install</button>
         <button type="button" class="top-btn" id="btn-phone-pair" onclick="openPhoneModal()" title="Open on mobile via QR code">📱 Phone</button>
         <button type="button" class="top-btn" id="btn-desktop-alerts" onclick="enableDesktopAlerts()">Enable Alerts</button>
         <button type="button" class="top-btn" id="btn-logout" onclick="tsLogout()" hidden title="Sign out of Task Studio">Log out</button>
@@ -4422,6 +4660,7 @@ UNIFIED_APP_PAGE = r"""<!DOCTYPE html>
             </div>
             <div class="pl-day-sched-actions">
               <button type="button" class="btn btn-xs btn-primary" onclick="focusOpen()" title="Open Pomodoro Focus Timer">⏱ Focus</button>
+              <button type="button" class="btn btn-xs" onclick="plOpenSummary()" title="Open Daily / Weekly / Monthly Task Summary">📋 Summary</button>
               <button type="button" class="btn btn-xs" id="pl-sound-btn" onclick="plToggleSound()">Sound: On</button>
               <button type="button" class="btn btn-xs" onclick="plTestAlert()">Test Chime</button>
               <button type="button" class="btn btn-xs" onclick="plExportCsv()">CSV</button>
@@ -4456,6 +4695,99 @@ UNIFIED_APP_PAGE = r"""<!DOCTYPE html>
             <div style="font-size:0.71rem; font-weight:700; color:var(--muted); margin-bottom:4px;">Hours by Category</div>
             <svg id="pl-an-chart" viewBox="0 0 320 96" aria-label="Planned hours by category chart"></svg>
           </div>
+        </div>
+      </details>
+
+      <details class="pl-summary-panel" id="pl-summary-details">
+        <summary class="pl-summary-summary">
+          <span>📋 Task Summary Report (Date / Weekly / Monthly)</span>
+          <span class="pl-analytics-badges">
+            <span class="pill" id="pl-sum-range-pill">Today</span>
+            <span class="pill pill-blue" id="pl-sum-open-pill">0 open</span>
+            <span class="pill pill-green" id="pl-sum-done-pill">0 done</span>
+            <span class="pill pill-red" id="pl-sum-over-pill">0 overdue</span>
+          </span>
+        </summary>
+        <div class="pl-sum-body">
+          <div class="pl-sum-toolbar">
+            <div class="pl-sum-controls">
+              <div class="segmented" role="tablist" aria-label="Summary period">
+                <button type="button" class="seg-btn is-active" id="pl-sum-m-date" onclick="plSumSetMode('date')">Date</button>
+                <button type="button" class="seg-btn" id="pl-sum-m-week" onclick="plSumSetMode('week')">Weekly</button>
+                <button type="button" class="seg-btn" id="pl-sum-m-month" onclick="plSumSetMode('month')">Monthly</button>
+                <button type="button" class="seg-btn" id="pl-sum-m-range" onclick="plSumSetMode('range')">Range</button>
+              </div>
+              <span class="pl-sum-nav-group" style="display:inline-flex; flex-wrap:wrap; align-items:center; gap:5px;">
+                <button type="button" class="btn btn-xs" id="pl-sum-prev" onclick="plSumShift(-1)" title="Previous period">◀</button>
+                <input id="pl-sum-date" type="date" class="input" style="width:146px; padding:4px 7px; font-size:0.78rem;" onchange="plSumOnDateChange()" aria-label="Summary reference date" />
+                <span id="pl-sum-range-inputs" hidden style="display:inline-flex; gap:4px; align-items:center; flex-wrap:wrap;">
+                  <input id="pl-sum-from" type="date" class="input" style="width:140px; padding:4px 7px; font-size:0.78rem;" onchange="plRenderSummary()" aria-label="From date" />
+                  <span style="font-size:0.75rem; color:var(--muted);">to</span>
+                  <input id="pl-sum-to" type="date" class="input" style="width:140px; padding:4px 7px; font-size:0.78rem;" onchange="plRenderSummary()" aria-label="To date" />
+                </span>
+                <button type="button" class="btn btn-xs" id="pl-sum-next" onclick="plSumShift(1)" title="Next period">▶</button>
+                <button type="button" class="btn btn-xs" onclick="plSumJumpToday()">Today</button>
+              </span>
+            </div>
+            <div class="pl-sum-controls">
+              <label style="display:inline-flex; align-items:center; gap:5px; font-size:0.75rem; color:var(--muted); cursor:pointer;">
+                <input type="checkbox" id="pl-sum-inc-backlog" onchange="plRenderSummary()" /> Include backlog
+              </label>
+              <button type="button" class="btn btn-xs" onclick="plSumCopyReport()" title="Copy formatted report for Slack, WhatsApp, or email">Copy Report</button>
+              <button type="button" class="btn btn-xs" onclick="plSumExportCsv()" title="Export summary tasks as CSV">CSV</button>
+              <button type="button" class="btn btn-xs" onclick="plSumExportMd()" title="Export summary report as Markdown">.md</button>
+            </div>
+          </div>
+
+          <div style="display:flex; justify-content:space-between; align-items:center; gap:8px; flex-wrap:wrap; font-size:0.78rem;">
+            <strong id="pl-sum-heading" style="color:var(--text);">Selected Date</strong>
+            <span id="pl-sum-backlog-note" style="color:var(--muted); font-size:0.73rem;"></span>
+          </div>
+
+          <div class="pl-sum-kpis">
+            <div class="pl-sum-kpi"><strong id="pl-sum-k-total">0</strong><span>Total Tasks</span><small id="pl-sum-k-total-h">0.0h planned</small></div>
+            <div class="pl-sum-kpi k-blue"><strong id="pl-sum-k-open">0</strong><span>Open (Active)</span><small id="pl-sum-k-open-h">0.0h left</small></div>
+            <div class="pl-sum-kpi k-green"><strong id="pl-sum-k-done">0</strong><span>Completed</span><small id="pl-sum-k-rate">0% rate</small></div>
+            <div class="pl-sum-kpi k-red"><strong id="pl-sum-k-over">0</strong><span>Overdue</span><small id="pl-sum-k-over-h">0.0h past due</small></div>
+            <div class="pl-sum-kpi k-amber"><strong id="pl-sum-k-high">0</strong><span>High Priority</span><small id="pl-sum-k-high-sub">0 open / 0 done</small></div>
+            <div class="pl-sum-kpi k-purple"><strong id="pl-sum-k-focus">0m</strong><span>Focus Logged</span><small id="pl-sum-k-focus-sub">0 session(s)</small></div>
+          </div>
+
+          <div class="pl-sum-progress" aria-label="Task status distribution">
+            <i id="pl-sum-bar-done" style="width:0%; background:var(--green);" title="Completed"></i>
+            <i id="pl-sum-bar-open" style="width:0%; background:var(--accent);" title="Open"></i>
+            <i id="pl-sum-bar-over" style="width:0%; background:var(--red);" title="Overdue"></i>
+          </div>
+
+          <div class="pl-sum-charts-grid">
+            <div class="pl-sum-box">
+              <div class="pl-sum-box-title">
+                <span id="pl-sum-chart-title">Status Breakdown</span>
+                <span style="display:inline-flex; gap:8px; font-weight:600; font-size:0.69rem;">
+                  <span><i class="cat-legend-dot" style="background:var(--green);"></i>Done</span>
+                  <span><i class="cat-legend-dot" style="background:var(--accent);"></i>Open</span>
+                  <span><i class="cat-legend-dot" style="background:var(--red);"></i>Overdue</span>
+                </span>
+              </div>
+              <svg id="pl-sum-trend-svg" class="pl-sum-trend-svg" viewBox="0 0 420 155" aria-label="Task summary trend chart"></svg>
+            </div>
+            <div class="pl-sum-box">
+              <div class="pl-sum-box-title"><span>By Category</span></div>
+              <div id="pl-sum-cat-wrap"></div>
+            </div>
+          </div>
+
+          <div class="pl-sum-list-head">
+            <div class="segmented">
+              <button type="button" class="seg-btn is-active" id="pl-sum-f-all" onclick="plSumSetFilter('all')">All</button>
+              <button type="button" class="seg-btn" id="pl-sum-f-open" onclick="plSumSetFilter('open')">Open</button>
+              <button type="button" class="seg-btn" id="pl-sum-f-done" onclick="plSumSetFilter('done')">Completed</button>
+              <button type="button" class="seg-btn is-overdue-btn" id="pl-sum-f-overdue" onclick="plSumSetFilter('overdue')">Overdue</button>
+              <button type="button" class="seg-btn" id="pl-sum-f-high" onclick="plSumSetFilter('high')">High</button>
+            </div>
+            <span id="pl-sum-list-count" style="font-size:0.74rem; color:var(--muted);">0 tasks</span>
+          </div>
+          <div id="pl-sum-list" class="pl-sum-list"></div>
         </div>
       </details>
 
@@ -5666,6 +5998,8 @@ UNIFIED_APP_PAGE = r"""<!DOCTYPE html>
         <button type="button" class="mobile-more-item" onclick="toggleMobileMore(false); switchView('diagrams');">◇ Diagrams</button>
         <button type="button" class="mobile-more-item" onclick="toggleMobileMore(false); switchView('prompts');">✦ Prompts</button>
         <button type="button" class="mobile-more-item" onclick="toggleMobileMore(false); switchView('bookmarks');">🔖 Bookmarks</button>
+        <button type="button" class="mobile-more-item" id="btn-install-more" hidden onclick="toggleMobileMore(false); installPwaApp();">📲 Install App</button>
+        <button type="button" class="mobile-more-item" onclick="toggleMobileMore(false); plOpenSummary();">📋 Task Summary</button>
         <button type="button" class="mobile-more-item" onclick="toggleMobileMore(false); focusOpen();">⏱ Focus Timer</button>
         <button type="button" class="mobile-more-item" onclick="toggleMobileMore(false); openPhoneModal();">📱 Phone QR</button>
         <button type="button" class="mobile-more-item" onclick="toggleMobileMore(false); enableDesktopAlerts();">🔔 Alerts</button>
@@ -6078,6 +6412,10 @@ UNIFIED_APP_PAGE = r"""<!DOCTYPE html>
         document.documentElement.setAttribute('data-theme', theme);
         document.getElementById('themeSelect').value = theme;
         localStorage.setItem('tb_theme', theme);
+        const mtc = document.getElementById('meta-theme-color');
+        if (mtc) {
+          mtc.setAttribute('content', theme === 'dark' ? '#090d14' : (theme === 'warm' ? '#2e261f' : '#0f172a'));
+        }
       };
 
       window.switchView = function (view) {
@@ -9256,7 +9594,489 @@ UNIFIED_APP_PAGE = r"""<!DOCTYPE html>
             <text x="268" y="${y + 12}" fill="var(--text)" font-size="11" font-family="var(--font-mono)" font-weight="700">${c.h.toFixed(1)}h</text>
           `;
         }).join('');
+        plRenderSummary();
       }
+
+      // -------------------------------------------------------------------
+      // Task Summary Report (Selected Date / Weekly / Monthly / Range)
+      // -------------------------------------------------------------------
+      let plSumState = {
+        mode: 'date',
+        refDate: '',
+        filter: 'all',
+        lastReport: null,
+      };
+      function plSumParseDate(ds) {
+        const parts = String(ds || '').split('-').map(Number);
+        if (parts.length !== 3 || !parts[0] || !parts[1] || !parts[2]) {
+          const now = new Date();
+          return new Date(now.getFullYear(), now.getMonth(), now.getDate());
+        }
+        return new Date(parts[0], parts[1] - 1, parts[2]);
+      }
+      function plSumFmtDate(dt) {
+        return `${dt.getFullYear()}-${String(dt.getMonth() + 1).padStart(2, '0')}-${String(dt.getDate()).padStart(2, '0')}`;
+      }
+      function plSumAddDays(ds, delta) {
+        const dt = plSumParseDate(ds);
+        dt.setDate(dt.getDate() + delta);
+        return plSumFmtDate(dt);
+      }
+      function plSumBounds() {
+        const dateInp = document.getElementById('pl-sum-date');
+        if (!plSumState.refDate) {
+          plSumState.refDate = (dateInp && dateInp.value) || ws.planner.selectedDate || todayStr();
+        }
+        if (dateInp && !dateInp.value) dateInp.value = plSumState.refDate;
+        const ref = plSumState.refDate;
+        if (plSumState.mode === 'week') {
+          const dt = plSumParseDate(ref);
+          const dow = (dt.getDay() + 6) % 7; // Mon=0..Sun=6
+          const mon = new Date(dt); mon.setDate(dt.getDate() - dow);
+          const sun = new Date(mon); sun.setDate(mon.getDate() + 6);
+          const s = plSumFmtDate(mon), e = plSumFmtDate(sun);
+          return {
+            start: s, end: e,
+            label: `${shortDateLabel(s)} – ${shortDateLabel(e)}`,
+            pill: `Week · ${shortDateLabel(s)}`,
+            fileTag: `weekly-${s}_to_${e}`,
+          };
+        }
+        if (plSumState.mode === 'month') {
+          const dt = plSumParseDate(ref);
+          const first = new Date(dt.getFullYear(), dt.getMonth(), 1);
+          const last = new Date(dt.getFullYear(), dt.getMonth() + 1, 0);
+          const s = plSumFmtDate(first), e = plSumFmtDate(last);
+          const mLabel = first.toLocaleDateString('en-US', { month: 'long', year: 'numeric' });
+          const mShort = first.toLocaleDateString('en-US', { month: 'short', year: 'numeric' });
+          return {
+            start: s, end: e,
+            label: mLabel,
+            pill: mShort,
+            fileTag: `monthly-${dt.getFullYear()}-${String(dt.getMonth() + 1).padStart(2, '0')}`,
+          };
+        }
+        if (plSumState.mode === 'range') {
+          const fromEl = document.getElementById('pl-sum-from');
+          const toEl = document.getElementById('pl-sum-to');
+          if (fromEl && !fromEl.value) fromEl.value = plSumAddDays(ref, -6);
+          if (toEl && !toEl.value) toEl.value = ref;
+          let s = (fromEl && fromEl.value) || plSumAddDays(ref, -6);
+          let e = (toEl && toEl.value) || ref;
+          if (s > e) { const tmp = s; s = e; e = tmp; }
+          return {
+            start: s, end: e,
+            label: `${shortDateLabel(s)} – ${shortDateLabel(e)}`,
+            pill: `${shortDateLabel(s)}–${shortDateLabel(e)}`,
+            fileTag: `range-${s}_to_${e}`,
+          };
+        }
+        const isToday = ref === todayStr();
+        return {
+          start: ref, end: ref,
+          label: `${friendlyDate(ref)}${isToday ? ' (Today)' : ''}`,
+          pill: isToday ? 'Today' : shortDateLabel(ref),
+          fileTag: `date-${ref}`,
+        };
+      }
+      function plSumTaskDate(t) {
+        return t.scheduledDate || t.completedAt || t.dueDate || '';
+      }
+      function plSumTaskStatus(t) {
+        if (t.done) return 'done';
+        if (isTaskOverdue(t)) return 'overdue';
+        return 'open';
+      }
+      function plSumCollectData() {
+        const bounds = plSumBounds();
+        const incBacklog = !!document.getElementById('pl-sum-inc-backlog')?.checked;
+        const todos = ws.planner.todos || [];
+        const backlogAll = todos.filter(t => !plSumTaskDate(t));
+        const matched = todos.filter(t => {
+          const d = plSumTaskDate(t);
+          if (!d) return incBacklog;
+          return d >= bounds.start && d <= bounds.end;
+        }).sort((a, b) => {
+          const da = plSumTaskDate(a) || '9999-99-99';
+          const db = plSumTaskDate(b) || '9999-99-99';
+          if (da !== db) return da.localeCompare(db);
+          return (a.scheduledStartSlot ?? 99) - (b.scheduledStartSlot ?? 99);
+        });
+        const hrsOf = arr => arr.reduce((acc, t) => acc + Number(t.slotsCount || 1) * 0.5, 0);
+        const done = matched.filter(t => t.done);
+        const overdue = matched.filter(t => !t.done && isTaskOverdue(t));
+        const open = matched.filter(t => !t.done && !isTaskOverdue(t));
+        const high = matched.filter(t => (t.priority || 'normal') === 'high');
+        const highOpen = high.filter(t => !t.done).length;
+        const highDone = high.filter(t => t.done).length;
+        const focusArr = focusEnsureSessions().filter(s => s.date && s.date >= bounds.start && s.date <= bounds.end);
+        const focusMins = focusArr.reduce((acc, s) => acc + Number(s.minutes || 0), 0);
+        const rate = matched.length ? Math.round((done.length / matched.length) * 100) : 0;
+
+        const catDefs = [
+          { key: 'deep-work', label: 'Deep Work' },
+          { key: 'meeting', label: 'Meeting' },
+          { key: 'admin', label: 'Admin' },
+          { key: 'personal', label: 'Personal' },
+        ];
+        const byCat = catDefs.map(c => {
+          const rows = matched.filter(t => (t.category || 'deep-work') === c.key);
+          return {
+            ...c,
+            total: rows.length,
+            done: rows.filter(t => t.done).length,
+            overdue: rows.filter(t => !t.done && isTaskOverdue(t)).length,
+            open: rows.filter(t => !t.done && !isTaskOverdue(t)).length,
+            hours: hrsOf(rows),
+          };
+        });
+
+        return {
+          bounds, incBacklog, matched,
+          backlogCount: backlogAll.length,
+          total: matched.length,
+          totalHrs: hrsOf(matched),
+          done, doneHrs: hrsOf(done),
+          open, openHrs: hrsOf(open),
+          overdue, overdueHrs: hrsOf(overdue),
+          high, highOpen, highDone,
+          focusMins, focusCount: focusArr.length,
+          rate, byCat,
+        };
+      }
+      function plSumRenderChart(rep) {
+        const svg = document.getElementById('pl-sum-trend-svg');
+        const titleEl = document.getElementById('pl-sum-chart-title');
+        if (!svg) return;
+        const W = 420, H = 155;
+
+        if (plSumState.mode === 'date') {
+          if (titleEl) titleEl.textContent = 'Selected Date Status Breakdown';
+          const rows = [
+            { label: 'Completed', count: rep.done.length, color: 'var(--green)' },
+            { label: 'Open', count: rep.open.length, color: 'var(--accent)' },
+            { label: 'Overdue', count: rep.overdue.length, color: 'var(--red)' },
+            { label: 'High Prio', count: rep.high.length, color: 'var(--amber)' },
+          ];
+          const maxV = Math.max(1, ...rows.map(r => r.count));
+          svg.innerHTML = rows.map((r, i) => {
+            const y = 18 + i * 32;
+            const bw = r.count ? Math.max(6, Math.round((r.count / maxV) * 265)) : 0;
+            return `
+              <text x="2" y="${y + 15}" fill="var(--muted)" font-size="11.5" font-weight="600">${r.label}</text>
+              <rect x="82" y="${y}" width="265" height="20" rx="5" fill="var(--border-subtle)"></rect>
+              ${bw ? `<rect x="82" y="${y}" width="${bw}" height="20" rx="5" fill="${r.color}"></rect>` : ''}
+              <text x="357" y="${y + 15}" fill="var(--text)" font-size="12" font-family="var(--font-mono)" font-weight="700">${r.count}</text>
+            `;
+          }).join('');
+          return;
+        }
+
+        // Build buckets for Weekly / Monthly / Range
+        const buckets = [];
+        const sDt = plSumParseDate(rep.bounds.start);
+        const eDt = plSumParseDate(rep.bounds.end);
+        const spanDays = Math.max(1, Math.round((eDt - sDt) / 86400000) + 1);
+
+        if (plSumState.mode === 'week' || spanDays <= 14) {
+          if (titleEl) titleEl.textContent = plSumState.mode === 'week' ? 'Daily Breakdown (Mon–Sun)' : `Daily Breakdown (${spanDays} days)`;
+          for (let i = 0; i < spanDays; i++) {
+            const d = new Date(sDt); d.setDate(sDt.getDate() + i);
+            const ds = plSumFmtDate(d);
+            const lbl = spanDays <= 7
+              ? d.toLocaleDateString('en-US', { weekday: 'short' })
+              : `${d.getMonth() + 1}/${d.getDate()}`;
+            buckets.push({ start: ds, end: ds, label: lbl });
+          }
+        } else {
+          if (titleEl) titleEl.textContent = plSumState.mode === 'month' ? 'Weekly Breakdown (Month)' : 'Period Breakdown';
+          let cur = new Date(sDt);
+          let idx = 1;
+          while (cur <= eDt) {
+            const bEnd = new Date(cur);
+            bEnd.setDate(cur.getDate() + (plSumState.mode === 'month' ? 6 : Math.max(6, Math.ceil(spanDays / 6) - 1)));
+            if (bEnd > eDt) bEnd.setTime(eDt.getTime());
+            buckets.push({
+              start: plSumFmtDate(cur),
+              end: plSumFmtDate(bEnd),
+              label: plSumState.mode === 'month' ? `W${idx}` : `${cur.getMonth() + 1}/${cur.getDate()}`,
+            });
+            cur = new Date(bEnd);
+            cur.setDate(cur.getDate() + 1);
+            idx++;
+          }
+        }
+
+        const stats = buckets.map(b => {
+          const rows = rep.matched.filter(t => {
+            const td = plSumTaskDate(t);
+            return td && td >= b.start && td <= b.end;
+          });
+          const done = rows.filter(t => t.done).length;
+          const overdue = rows.filter(t => !t.done && isTaskOverdue(t)).length;
+          const open = rows.filter(t => !t.done && !isTaskOverdue(t)).length;
+          return { ...b, done, open, overdue, total: done + open + overdue };
+        });
+
+        const padL = 24, padR = 12, padT = 18, padB = 30;
+        const chartW = W - padL - padR;
+        const chartH = H - padT - padB;
+        const maxV = Math.max(1, ...stats.map(s => s.total));
+        const slotW = chartW / Math.max(1, stats.length);
+        const barW = Math.min(34, Math.max(10, slotW * 0.62));
+
+        let out = `<line x1="${padL}" y1="${padT + chartH}" x2="${W - padR}" y2="${padT + chartH}" stroke="var(--border)" />`;
+        stats.forEach((s, i) => {
+          const x = padL + i * slotW + (slotW - barW) / 2;
+          let yCur = padT + chartH;
+          const seg = (val, color) => {
+            if (!val) return '';
+            const h = Math.max(3, Math.round((val / maxV) * chartH));
+            yCur -= h;
+            return `<rect x="${x.toFixed(1)}" y="${yCur}" width="${barW.toFixed(1)}" height="${h}" rx="2" fill="${color}"></rect>`;
+          };
+          out += seg(s.done, 'var(--green)');
+          out += seg(s.open, 'var(--accent)');
+          out += seg(s.overdue, 'var(--red)');
+          if (s.total > 0) {
+            out += `<text x="${(x + barW / 2).toFixed(1)}" y="${Math.max(11, yCur - 4)}" text-anchor="middle" fill="var(--text)" font-size="10" font-family="var(--font-mono)" font-weight="700">${s.total}</text>`;
+          }
+          out += `<text x="${(x + barW / 2).toFixed(1)}" y="${H - 11}" text-anchor="middle" fill="var(--muted)" font-size="10.5" font-weight="600">${esc(s.label)}</text>`;
+        });
+        svg.innerHTML = out;
+      }
+      window.plRenderSummary = function () {
+        if (!document.getElementById('pl-summary-details')) return;
+        const rep = plSumCollectData();
+        plSumState.lastReport = rep;
+
+        const setTxt = (id, v) => { const el = document.getElementById(id); if (el) el.textContent = v; };
+        setTxt('pl-sum-range-pill', rep.bounds.pill);
+        setTxt('pl-sum-open-pill', `${rep.open.length} open`);
+        setTxt('pl-sum-done-pill', `${rep.done.length} done`);
+        setTxt('pl-sum-over-pill', `${rep.overdue.length} overdue`);
+        setTxt('pl-sum-heading', rep.bounds.label);
+        setTxt('pl-sum-backlog-note', rep.incBacklog
+          ? `Includes ${rep.backlogCount} unscheduled backlog task(s)`
+          : (rep.backlogCount ? `${rep.backlogCount} unscheduled backlog task(s) excluded` : ''));
+
+        setTxt('pl-sum-k-total', String(rep.total));
+        setTxt('pl-sum-k-total-h', `${rep.totalHrs.toFixed(1)}h planned`);
+        setTxt('pl-sum-k-open', String(rep.open.length));
+        setTxt('pl-sum-k-open-h', `${rep.openHrs.toFixed(1)}h left`);
+        setTxt('pl-sum-k-done', String(rep.done.length));
+        setTxt('pl-sum-k-rate', `${rep.rate}% done`);
+        setTxt('pl-sum-k-over', String(rep.overdue.length));
+        setTxt('pl-sum-k-over-h', `${rep.overdueHrs.toFixed(1)}h past due`);
+        setTxt('pl-sum-k-high', String(rep.high.length));
+        setTxt('pl-sum-k-high-sub', `${rep.highOpen} open / ${rep.highDone} done`);
+        setTxt('pl-sum-k-focus', `${rep.focusMins}m`);
+        setTxt('pl-sum-k-focus-sub', `${rep.focusCount} session(s)`);
+
+        const denom = Math.max(1, rep.total);
+        const setBar = (id, n) => { const el = document.getElementById(id); if (el) el.style.width = rep.total ? `${(n / denom) * 100}%` : '0%'; };
+        setBar('pl-sum-bar-done', rep.done.length);
+        setBar('pl-sum-bar-open', rep.open.length);
+        setBar('pl-sum-bar-over', rep.overdue.length);
+
+        plSumRenderChart(rep);
+
+        const catWrap = document.getElementById('pl-sum-cat-wrap');
+        if (catWrap) {
+          catWrap.innerHTML = `
+            <table class="pl-sum-cat-table">
+              <thead><tr><th>Category</th><th>Open</th><th>Done</th><th>Over</th><th>Hrs</th></tr></thead>
+              <tbody>
+                ${rep.byCat.map(c => `
+                  <tr>
+                    <td>${esc(c.label)}</td>
+                    <td style="color:var(--accent);">${c.open}</td>
+                    <td style="color:var(--green);">${c.done}</td>
+                    <td style="color:${c.overdue ? 'var(--red)' : 'var(--muted)'};">${c.overdue}</td>
+                    <td>${c.hours.toFixed(1)}</td>
+                  </tr>
+                `).join('')}
+              </tbody>
+            </table>
+          `;
+        }
+
+        const f = plSumState.filter;
+        const rows = rep.matched.filter(t => {
+          const st = plSumTaskStatus(t);
+          if (f === 'open') return st === 'open';
+          if (f === 'done') return st === 'done';
+          if (f === 'overdue') return st === 'overdue';
+          if (f === 'high') return (t.priority || 'normal') === 'high';
+          return true;
+        });
+        setTxt('pl-sum-list-count', `${rows.length} task${rows.length === 1 ? '' : 's'}`);
+
+        const catLabels = { 'deep-work': 'Deep Work', meeting: 'Meeting', admin: 'Admin', personal: 'Personal' };
+        const listEl = document.getElementById('pl-sum-list');
+        if (listEl) {
+          if (!rows.length) {
+            listEl.innerHTML = `<div class="empty-box" style="padding:16px;">No tasks found for this period &amp; filter.</div>`;
+          } else {
+            listEl.innerHTML = rows.map(t => {
+              const st = plSumTaskStatus(t);
+              const td = plSumTaskDate(t);
+              const timeStr = (t.scheduledDate && t.scheduledStartSlot !== null && t.scheduledStartSlot !== undefined)
+                ? ` · ${slotRange(t.scheduledStartSlot, t.slotsCount || 1)}`
+                : '';
+              const badge = st === 'done'
+                ? `<span class="pill pill-green">✓ Done</span>`
+                : (st === 'overdue' ? `<span class="pill pill-red">Overdue</span>` : `<span class="pill pill-blue">Open</span>`);
+              return `
+                <div class="pl-sum-row st-${st}">
+                  <input type="checkbox" ${t.done ? 'checked' : ''} onchange="plToggleDone('${t.id}')" style="margin-top:3px;" aria-label="Toggle ${esc(t.title)}" />
+                  <div class="pl-sum-row-main">
+                    <div class="pl-sum-row-title">${esc(t.title)}</div>
+                    <div class="pl-sum-row-meta">
+                      ${badge}
+                      <span>${td ? esc(shortDateLabel(td) + timeStr) : 'Backlog'}</span>
+                      <span class="pill">${formatDuration(t.slotsCount || 1)}</span>
+                      <span class="pill">${esc(catLabels[t.category] || t.category || 'Deep Work')}</span>
+                      ${(t.priority === 'high') ? `<span class="pill pill-red">High</span>` : ''}
+                      ${(t.logs && t.logs.length) ? `<span class="pill pill-amber">${t.logs.length} log${t.logs.length > 1 ? 's' : ''}</span>` : ''}
+                    </div>
+                  </div>
+                </div>
+              `;
+            }).join('');
+          }
+        }
+      };
+      window.plSumSetMode = function (mode) {
+        plSumState.mode = ['date', 'week', 'month', 'range'].includes(mode) ? mode : 'date';
+        ['date', 'week', 'month', 'range'].forEach(m => {
+          document.getElementById(`pl-sum-m-${m}`)?.classList.toggle('is-active', m === plSumState.mode);
+        });
+        const isRange = plSumState.mode === 'range';
+        const dEl = document.getElementById('pl-sum-date');
+        const rEl = document.getElementById('pl-sum-range-inputs');
+        const prevEl = document.getElementById('pl-sum-prev');
+        const nextEl = document.getElementById('pl-sum-next');
+        if (dEl) dEl.hidden = isRange;
+        if (rEl) rEl.hidden = !isRange;
+        if (prevEl) prevEl.hidden = isRange;
+        if (nextEl) nextEl.hidden = isRange;
+        plRenderSummary();
+      };
+      window.plSumOnDateChange = function () {
+        const val = document.getElementById('pl-sum-date')?.value;
+        if (val) plSumState.refDate = val;
+        plRenderSummary();
+      };
+      window.plSumShift = function (dir) {
+        const dt = plSumParseDate(plSumState.refDate || todayStr());
+        if (plSumState.mode === 'week') dt.setDate(dt.getDate() + dir * 7);
+        else if (plSumState.mode === 'month') dt.setMonth(dt.getMonth() + dir);
+        else dt.setDate(dt.getDate() + dir);
+        plSumState.refDate = plSumFmtDate(dt);
+        const dEl = document.getElementById('pl-sum-date');
+        if (dEl) dEl.value = plSumState.refDate;
+        plRenderSummary();
+      };
+      window.plSumJumpToday = function () {
+        const today = todayStr();
+        plSumState.refDate = today;
+        const dEl = document.getElementById('pl-sum-date');
+        if (dEl) dEl.value = today;
+        if (plSumState.mode === 'range') {
+          const fromEl = document.getElementById('pl-sum-from');
+          const toEl = document.getElementById('pl-sum-to');
+          if (fromEl) fromEl.value = plSumAddDays(today, -6);
+          if (toEl) toEl.value = today;
+        }
+        plRenderSummary();
+      };
+      window.plSumSetFilter = function (f) {
+        plSumState.filter = f;
+        ['all', 'open', 'done', 'overdue', 'high'].forEach(k => {
+          document.getElementById(`pl-sum-f-${k}`)?.classList.toggle('is-active', k === f);
+        });
+        plRenderSummary();
+      };
+      window.plOpenSummary = function () {
+        if (ws.activeView !== 'planner') switchView('planner');
+        const det = document.getElementById('pl-summary-details');
+        if (det) {
+          det.open = true;
+          plRenderSummary();
+          setTimeout(() => det.scrollIntoView({ behavior: 'smooth', block: 'start' }), 40);
+        }
+      };
+      function plSumBuildMarkdown(rep) {
+        const lines = [
+          `# Task Summary — ${rep.bounds.label}`,
+          `- **Total:** ${rep.total} (${rep.totalHrs.toFixed(1)}h) · **Completion Rate:** ${rep.rate}%`,
+          `- **Completed:** ${rep.done.length} (${rep.doneHrs.toFixed(1)}h) | **Open:** ${rep.open.length} (${rep.openHrs.toFixed(1)}h) | **Overdue:** ${rep.overdue.length} (${rep.overdueHrs.toFixed(1)}h)`,
+          `- **High Priority:** ${rep.high.length} (${rep.highOpen} open / ${rep.highDone} done) · **Focus Logged:** ${rep.focusMins}m (${rep.focusCount} sessions)`,
+          '',
+          '## By Category',
+          '| Category | Open | Done | Overdue | Hours |',
+          '| --- | ---: | ---: | ---: | ---: |',
+          ...rep.byCat.map(c => `| ${c.label} | ${c.open} | ${c.done} | ${c.overdue} | ${c.hours.toFixed(1)} |`),
+        ];
+        const addSection = (heading, arr, box) => {
+          if (!arr.length) return;
+          lines.push('', `## ${heading} (${arr.length})`);
+          arr.forEach(t => {
+            const td = plSumTaskDate(t) || 'Backlog';
+            const slot = (t.scheduledDate && t.scheduledStartSlot !== null && t.scheduledStartSlot !== undefined)
+              ? ` ${slotRange(t.scheduledStartSlot, t.slotsCount || 1)}`
+              : '';
+            lines.push(`- [${box}] ${t.title} — ${td}${slot} (${formatDuration(t.slotsCount || 1)}, ${t.priority || 'normal'})`);
+          });
+        };
+        addSection('Overdue', rep.overdue, ' ');
+        addSection('Open', rep.open, ' ');
+        addSection('Completed', rep.done, 'x');
+        return lines.join('\n');
+      }
+      function plSumDownload(filename, content, mime) {
+        const blob = new Blob([content], { type: mime });
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url; a.download = filename;
+        document.body.appendChild(a); a.click(); a.remove();
+        URL.revokeObjectURL(url);
+      }
+      window.plSumCopyReport = function () {
+        const rep = plSumState.lastReport || plSumCollectData();
+        copyText(plSumBuildMarkdown(rep), 'Task summary copied to clipboard!');
+      };
+      window.plSumExportMd = function () {
+        const rep = plSumState.lastReport || plSumCollectData();
+        plSumDownload(`task-summary-${rep.bounds.fileTag}.md`, plSumBuildMarkdown(rep), 'text/markdown;charset=utf-8');
+        showToast('Exported Markdown task summary!');
+      };
+      window.plSumExportCsv = function () {
+        const rep = plSumState.lastReport || plSumCollectData();
+        const csvCell = v => `"${String(v ?? '').replace(/"/g, '""')}"`;
+        const rows = [['Date', 'Time Slot', 'Title', 'Status', 'Priority', 'Category', 'Duration (hrs)', 'Repeat', 'Logs']];
+        rep.matched.forEach(t => {
+          const st = t.done ? 'Completed' : (isTaskOverdue(t) ? 'Overdue' : 'Open');
+          const slot = (t.scheduledDate && t.scheduledStartSlot !== null && t.scheduledStartSlot !== undefined)
+            ? slotRange(t.scheduledStartSlot, t.slotsCount || 1)
+            : '';
+          rows.push([
+            plSumTaskDate(t) || 'Backlog',
+            slot,
+            t.title,
+            st,
+            t.priority || 'normal',
+            t.category || 'deep-work',
+            (Number(t.slotsCount || 1) * 0.5).toFixed(1),
+            t.repeat || 'none',
+            (t.logs || []).length,
+          ]);
+        });
+        const body = rows.map(r => r.map(csvCell).join(',')).join('\n');
+        plSumDownload(`task-summary-${rep.bounds.fileTag}.csv`, body, 'text/csv;charset=utf-8');
+        showToast('Exported CSV task summary!');
+      };
       function plRenderDaySchedule() {
         const box = document.getElementById('pl-day-cards');
         if (!box) return;
@@ -9349,7 +10169,19 @@ UNIFIED_APP_PAGE = r"""<!DOCTYPE html>
         }
         box.innerHTML = html;
       }
-      window.plSetDate = function (d) { if (d) { ws.planner.selectedDate = d; plEditSlotKey = null; plRenderAll(); saveWs(); } };
+      window.plSetDate = function (d) {
+        if (d) {
+          ws.planner.selectedDate = d;
+          plEditSlotKey = null;
+          if (plSumState.mode === 'date') {
+            plSumState.refDate = d;
+            const sd = document.getElementById('pl-sum-date');
+            if (sd) sd.value = d;
+          }
+          plRenderAll();
+          saveWs();
+        }
+      };
       window.plShiftDate = function (delta) {
         const [y, m, d] = ws.planner.selectedDate.split('-').map(Number);
         const dt = new Date(y, m - 1, d + delta);
@@ -11666,6 +12498,42 @@ UNIFIED_APP_PAGE = r"""<!DOCTYPE html>
         qaOpen();
       });
 
+      let deferredInstallPrompt = null;
+      function syncInstallButtons(show) {
+        ['btn-install-pwa', 'btn-install-more'].forEach(id => {
+          const el = document.getElementById(id);
+          if (el) el.hidden = !show;
+        });
+      }
+      window.addEventListener('beforeinstallprompt', (e) => {
+        e.preventDefault();
+        deferredInstallPrompt = e;
+        syncInstallButtons(true);
+      });
+      window.addEventListener('appinstalled', () => {
+        deferredInstallPrompt = null;
+        syncInstallButtons(false);
+        showToast('Task Studio installed on your device!');
+      });
+      window.installPwaApp = async function () {
+        if (!deferredInstallPrompt) {
+          openPhoneModal();
+          return;
+        }
+        deferredInstallPrompt.prompt();
+        const choice = await deferredInstallPrompt.userChoice.catch(() => ({ outcome: 'dismissed' }));
+        if (choice.outcome === 'accepted') {
+          deferredInstallPrompt = null;
+          syncInstallButtons(false);
+        }
+      };
+      function syncOfflineBanner() {
+        const b = document.getElementById('offline-banner');
+        if (b) b.hidden = navigator.onLine !== false;
+      }
+      window.addEventListener('online', () => { syncOfflineBanner(); syncNow(); });
+      window.addEventListener('offline', syncOfflineBanner);
+
       // ===================================================================
       // Bootstrap
       // ===================================================================
@@ -11678,10 +12546,14 @@ UNIFIED_APP_PAGE = r"""<!DOCTYPE html>
       bmLoad();
       catLoad();
       fsLoadFiles();
+      syncOfflineBanner();
       const hashView = location.hash.slice(1);
       if (hashView === 'quick-add') {
         switchView('planner');
         setTimeout(() => qaOpen('task'), 120);
+      } else if (hashView === 'summary') {
+        switchView('planner');
+        setTimeout(() => plOpenSummary(), 120);
       } else {
         switchView(['mindmap', 'diagrams', 'planner', 'batches', 'prompts', 'catalysts', 'bookmarks'].includes(hashView) ? hashView : 'mindmap');
       }
