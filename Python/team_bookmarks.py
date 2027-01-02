@@ -1211,28 +1211,34 @@ PWA_ICON_SVG = """<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 192 192">
 </svg>"""
 
 PWA_MANIFEST_JSON = json.dumps({
+    "id": "/",
     "name": "Task Studio",
     "short_name": "Task Studio",
-    "description": "Mind Map, Flow Diagrams, 30-minute Time Planner, Focus Mode, Catalysts & Team Bookmarks",
+    "description": "Mind Map, Flow Diagrams, 30-minute Time Planner, Focus Mode, Task Summary, Catalysts & Bookmarks",
     "start_url": "/#planner",
+    "scope": "/",
     "display": "standalone",
+    "display_override": ["standalone", "minimal-ui"],
     "orientation": "any",
+    "categories": ["productivity", "finance"],
     "theme_color": "#0f172a",
     "background_color": "#f5f6f7",
     "icons": [
-        {"src": "/icon-192.png", "sizes": "192x192", "type": "image/png", "purpose": "any maskable"},
-        {"src": "/icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "any maskable"},
+        {"src": "/icon-192.png", "sizes": "192x192", "type": "image/png", "purpose": "any"},
+        {"src": "/icon-192.png", "sizes": "192x192", "type": "image/png", "purpose": "maskable"},
+        {"src": "/icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "any"},
+        {"src": "/icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "maskable"},
         {"src": "/icon.svg", "sizes": "any", "type": "image/svg+xml"},
     ],
     "shortcuts": [
         {"name": "Time Planner", "short_name": "Tasks", "url": "/#planner", "icons": [{"src": "/icon-192.png", "sizes": "192x192"}]},
+        {"name": "Task Summary", "short_name": "Summary", "url": "/#summary", "icons": [{"src": "/icon-192.png", "sizes": "192x192"}]},
         {"name": "Catalyst Tracker", "short_name": "Catalysts", "url": "/#catalysts", "icons": [{"src": "/icon-192.png", "sizes": "192x192"}]},
-        {"name": "Mind Map", "short_name": "Mind Map", "url": "/#mindmap", "icons": [{"src": "/icon-192.png", "sizes": "192x192"}]},
         {"name": "Quick Capture", "short_name": "Quick Add", "url": "/#quick-add", "icons": [{"src": "/icon-192.png", "sizes": "192x192"}]},
     ],
 }, indent=2)
 
-PWA_SW_JS = """const CACHE_NAME = 'task-studio-shell-v2';
+PWA_SW_JS = """const CACHE_NAME = 'task-studio-shell-v3';
 const SHELL_URLS = ['/', '/manifest.json', '/icon.svg', '/icon-192.png', '/icon-512.png'];
 
 self.addEventListener('install', (event) => {
@@ -1394,10 +1400,12 @@ UNIFIED_APP_PAGE = r"""<!DOCTYPE html>
 <html lang="en" data-theme="light">
 <head>
   <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
-  <meta name="theme-color" content="#0f172a" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover, interactive-widget=resizes-content" />
+  <meta name="theme-color" id="meta-theme-color" content="#0f172a" />
+  <meta name="format-detection" content="telephone=no" />
   <meta name="apple-mobile-web-app-capable" content="yes" />
   <meta name="mobile-web-app-capable" content="yes" />
+  <meta name="application-name" content="Task Studio" />
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
   <meta name="apple-mobile-web-app-title" content="Task Studio" />
   <link rel="manifest" href="/manifest.json" />
@@ -3994,8 +4002,61 @@ UNIFIED_APP_PAGE = r"""<!DOCTYPE html>
     }
     .qr-box img { width: 220px; height: 220px; display: block; image-rendering: pixelated; }
 
+    .offline-banner {
+      background: #b45309;
+      color: #fff;
+      font-size: 0.78rem;
+      font-weight: 600;
+      text-align: center;
+      padding: 6px 12px;
+      position: sticky;
+      top: 0;
+      z-index: 110;
+    }
+    .offline-banner[hidden] { display: none; }
+    .install-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      border: 1px solid rgba(96, 165, 250, 0.45);
+      background: rgba(37, 99, 235, 0.25);
+      color: #eff6ff;
+      border-radius: 999px;
+      padding: 4px 10px;
+      font-size: 0.74rem;
+      font-weight: 700;
+      cursor: pointer;
+      white-space: nowrap;
+    }
+    .install-pill[hidden] { display: none; }
+
     @media (max-width: 768px) {
-      html, body, .app-shell, .view-pane { overflow-x: clip; max-width: 100%; }
+      html, body {
+        overflow-x: clip;
+        max-width: 100%;
+        overscroll-behavior-y: contain;
+        -webkit-tap-highlight-color: transparent;
+      }
+      .app-shell, .view-pane {
+        overflow-x: clip;
+        max-width: 100%;
+        min-height: 100dvh;
+      }
+      .topbar, .mobile-bottom-nav, .btn, .seg-btn, .quick-fab, .qa-chip, .mb-nav-btn {
+        user-select: none;
+        -webkit-user-select: none;
+      }
+      .topbar {
+        min-height: 50px;
+        flex-wrap: nowrap;
+        justify-content: space-between;
+        padding: max(8px, env(safe-area-inset-top)) 12px 8px;
+        gap: 8px;
+      }
+      .brand h1 { font-size: 0.96rem; white-space: nowrap; }
+      .brand-sub { display: none !important; }
+      .topbar-right { gap: 6px; flex-wrap: nowrap; }
+      .sync-pill { padding: 3px 8px; font-size: 0.7rem; }
       .pl-grid > *, .pl-left, .pl-card, .panel, .pl-top-strip, .pl-day-sched, .pl-analytics-strip {
         min-width: 0 !important;
         max-width: 100% !important;
@@ -4020,10 +4081,12 @@ UNIFIED_APP_PAGE = r"""<!DOCTYPE html>
         z-index: 90;
         display: grid;
         grid-template-columns: repeat(5, minmax(0, 1fr));
-        background: var(--surface);
+        background: color-mix(in srgb, var(--surface) 92%, transparent);
+        backdrop-filter: blur(14px);
+        -webkit-backdrop-filter: blur(14px);
         border-top: 1px solid var(--border);
-        padding: 4px 4px max(6px, env(safe-area-inset-bottom));
-        box-shadow: 0 -4px 16px rgba(15, 23, 42, 0.08);
+        padding: 4px 4px max(7px, env(safe-area-inset-bottom));
+        box-shadow: 0 -4px 18px rgba(15, 23, 42, 0.09);
       }
       .mb-nav-btn {
         display: flex;
@@ -4038,10 +4101,12 @@ UNIFIED_APP_PAGE = r"""<!DOCTYPE html>
         font-size: 0.67rem;
         font-weight: 600;
         cursor: pointer;
-        border-radius: 8px;
+        border-radius: 10px;
         position: relative;
+        transition: transform 0.1s ease, background 0.15s ease;
       }
-      .mb-nav-btn .mb-ico { font-size: 1.05rem; line-height: 1.1; }
+      .mb-nav-btn:active { transform: scale(0.93); }
+      .mb-nav-btn .mb-ico { font-size: 1.08rem; line-height: 1.1; }
       .mb-nav-btn.is-active { color: var(--accent); background: var(--accent-soft); }
       .mb-nav-badge {
         position: absolute;
@@ -4058,32 +4123,42 @@ UNIFIED_APP_PAGE = r"""<!DOCTYPE html>
         line-height: 15px;
         font-family: var(--font-mono);
       }
-      .view-pane { padding-bottom: calc(84px + env(safe-area-inset-bottom)) !important; }
+      .view-pane { padding: 10px 8px calc(88px + env(safe-area-inset-bottom)) !important; }
       .quick-fab {
         right: 14px;
         bottom: calc(74px + env(safe-area-inset-bottom));
-        width: 50px;
-        height: 50px;
+        width: 52px;
+        height: 52px;
       }
       .focus-minibar {
         bottom: calc(74px + env(safe-area-inset-bottom));
         left: 12px;
-        right: 72px;
+        right: 76px;
         transform: none;
         justify-content: space-between;
       }
       .focus-minibar-title { max-width: 100px; }
-      .toast { bottom: calc(136px + env(safe-area-inset-bottom)) !important; }
+      .toast { bottom: calc(138px + env(safe-area-inset-bottom)) !important; }
+      /* Bottom-sheet feel for dialogs on mobile */
       dialog {
+        width: 100% !important;
+        max-width: 100% !important;
         max-height: 92dvh;
         overflow-y: auto;
-        padding: 16px;
-        border-radius: 14px;
+        overscroll-behavior: contain;
+        margin: auto 0 0 0;
+        padding: 16px 16px max(22px, env(safe-area-inset-bottom));
+        border-radius: 18px 18px 0 0;
+        border-bottom: 0;
+        box-shadow: 0 -10px 34px rgba(15, 23, 42, 0.28);
       }
-      .btn, .input, .select, .textarea { min-height: 38px; max-width: 100%; }
-      .btn-xs { min-height: 30px; padding: 4px 8px; }
+      .btn, .input, .select, .textarea { min-height: 40px; max-width: 100%; }
+      /* Prevent mobile browser auto-zoom when focusing inputs */
+      .input, .select, .textarea { font-size: 16px; }
+      .btn-xs { min-height: 32px; padding: 4px 9px; font-size: 0.78rem; }
       .cat-item-row { padding: 10px; }
       .pl-todo-actions .btn, .cat-card-head .btn { flex: 1 1 auto; justify-content: center; }
+      .panel { border-radius: 12px; }
     }
 
     /* 5. Task Summary Report (Selected Date / Weekly / Monthly / Range) */
@@ -4250,6 +4325,7 @@ UNIFIED_APP_PAGE = r"""<!DOCTYPE html>
 </head>
 <body>
   <div class="app-shell">
+    <div id="offline-banner" class="offline-banner" hidden>Offline — showing cached data. Changes sync when reconnected.</div>
     <!-- ==================== UNIFIED TOP BAR ==================== -->
     <header class="topbar">
       <div class="brand">
@@ -4291,6 +4367,7 @@ UNIFIED_APP_PAGE = r"""<!DOCTYPE html>
           <option value="warm">Warm Linen</option>
           <option value="dark">Dark Slate</option>
         </select>
+        <button type="button" id="btn-install-pwa" class="install-pill" hidden onclick="installPwaApp()" title="Install Task Studio as an Android app">📲 Install</button>
         <button type="button" class="top-btn" id="btn-phone-pair" onclick="openPhoneModal()" title="Open on mobile via QR code">📱 Phone</button>
         <button type="button" class="top-btn" id="btn-desktop-alerts" onclick="enableDesktopAlerts()">Enable Alerts</button>
         <button type="button" class="top-btn" id="btn-logout" onclick="tsLogout()" hidden title="Sign out of Task Studio">Log out</button>
@@ -5921,6 +5998,7 @@ UNIFIED_APP_PAGE = r"""<!DOCTYPE html>
         <button type="button" class="mobile-more-item" onclick="toggleMobileMore(false); switchView('diagrams');">◇ Diagrams</button>
         <button type="button" class="mobile-more-item" onclick="toggleMobileMore(false); switchView('prompts');">✦ Prompts</button>
         <button type="button" class="mobile-more-item" onclick="toggleMobileMore(false); switchView('bookmarks');">🔖 Bookmarks</button>
+        <button type="button" class="mobile-more-item" id="btn-install-more" hidden onclick="toggleMobileMore(false); installPwaApp();">📲 Install App</button>
         <button type="button" class="mobile-more-item" onclick="toggleMobileMore(false); plOpenSummary();">📋 Task Summary</button>
         <button type="button" class="mobile-more-item" onclick="toggleMobileMore(false); focusOpen();">⏱ Focus Timer</button>
         <button type="button" class="mobile-more-item" onclick="toggleMobileMore(false); openPhoneModal();">📱 Phone QR</button>
@@ -6334,6 +6412,10 @@ UNIFIED_APP_PAGE = r"""<!DOCTYPE html>
         document.documentElement.setAttribute('data-theme', theme);
         document.getElementById('themeSelect').value = theme;
         localStorage.setItem('tb_theme', theme);
+        const mtc = document.getElementById('meta-theme-color');
+        if (mtc) {
+          mtc.setAttribute('content', theme === 'dark' ? '#090d14' : (theme === 'warm' ? '#2e261f' : '#0f172a'));
+        }
       };
 
       window.switchView = function (view) {
@@ -12416,6 +12498,42 @@ UNIFIED_APP_PAGE = r"""<!DOCTYPE html>
         qaOpen();
       });
 
+      let deferredInstallPrompt = null;
+      function syncInstallButtons(show) {
+        ['btn-install-pwa', 'btn-install-more'].forEach(id => {
+          const el = document.getElementById(id);
+          if (el) el.hidden = !show;
+        });
+      }
+      window.addEventListener('beforeinstallprompt', (e) => {
+        e.preventDefault();
+        deferredInstallPrompt = e;
+        syncInstallButtons(true);
+      });
+      window.addEventListener('appinstalled', () => {
+        deferredInstallPrompt = null;
+        syncInstallButtons(false);
+        showToast('Task Studio installed on your device!');
+      });
+      window.installPwaApp = async function () {
+        if (!deferredInstallPrompt) {
+          openPhoneModal();
+          return;
+        }
+        deferredInstallPrompt.prompt();
+        const choice = await deferredInstallPrompt.userChoice.catch(() => ({ outcome: 'dismissed' }));
+        if (choice.outcome === 'accepted') {
+          deferredInstallPrompt = null;
+          syncInstallButtons(false);
+        }
+      };
+      function syncOfflineBanner() {
+        const b = document.getElementById('offline-banner');
+        if (b) b.hidden = navigator.onLine !== false;
+      }
+      window.addEventListener('online', () => { syncOfflineBanner(); syncNow(); });
+      window.addEventListener('offline', syncOfflineBanner);
+
       // ===================================================================
       // Bootstrap
       // ===================================================================
@@ -12428,10 +12546,14 @@ UNIFIED_APP_PAGE = r"""<!DOCTYPE html>
       bmLoad();
       catLoad();
       fsLoadFiles();
+      syncOfflineBanner();
       const hashView = location.hash.slice(1);
       if (hashView === 'quick-add') {
         switchView('planner');
         setTimeout(() => qaOpen('task'), 120);
+      } else if (hashView === 'summary') {
+        switchView('planner');
+        setTimeout(() => plOpenSummary(), 120);
       } else {
         switchView(['mindmap', 'diagrams', 'planner', 'batches', 'prompts', 'catalysts', 'bookmarks'].includes(hashView) ? hashView : 'mindmap');
       }
